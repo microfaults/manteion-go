@@ -1,114 +1,259 @@
 # manteion-go
 
-Control plane of the faults-lab interventional performance-attribution instrument. Manteion owns
-the experiment/phase state machine, the rule oracle the atropos-go SDKs poll, the recorded-cache
-store, and the zeus load driver: it freezes services, serves their recordings back to them as replay
-sets, drives a fixed load, and judges whether the resulting latency deltas are scientifically valid.
+manteion is the control plane of faults-lab, written in Go on Postgres. It stores rules, fault
+specs and experiments, serves every atropos instance the desired-state document that instance
+long-polls, runs experiment phases (freeze services, serve recordings back as replay sets, drive
+load through zeus), and records a fidelity verdict for each frozen phase.
 
-## The instrument in one paragraph
+## Where it sits
 
-To measure a service's latency contribution, manteion runs an experiment as an ordered sequence of
-phases. The **baseline** phase replays a fixed workflow (zeus → k6) while every service's atropos
-SDK records its egress HTTP responses and pushes them to manteion (NDJSON batches with
-per-`(experiment, phase)` accounting); the phase ends with a **drain barrier** — every expected SDK
-instance must flush and account for its records before the phase may complete. An **isolation**
-phase turns the baseline recording into an immutable replay-set artifact that the target service's
-instances pull and verify (entry count and W5 checksum) before any load starts, **freezes** the
-service — its egress is answered from the installed replay set with a synthetic delay, and misses
-fail closed (a counted synthetic 503, never a live call) — replays the same load, and reads the
-latency delta. Every frozen phase gets a **fidelity verdict** (`VALID | VALID_WITH_WARNINGS |
-INVALID`) computed from per-phase SDK counters, so a leak, a mis-keyed record, or an incomplete
-recording surfaces as a verdict, not as silently skewed numbers.
+faults-lab is five repositories:
+
+- `atropos-go`: the Go SDK embedded in each service (fault injection, cache-box record and replay,
+  OpenTelemetry), plus the `atroposd` sidecar and the `atropos-agent` node agent.
+- `manteion-go`: this repository.
+- `zeus-go`: the load generator. It runs k6 workflows and vegeta attacks when manteion asks.
+- `service-beds`: the measured system, a Go port of Google's Online Boutique with atropos embedded.
+- `manteion-ui`: the React operator console.
+
+zeus sends load to the bed. Every atropos instance registers with manteion and then long-polls it
+for its desired state. manteion never pushes rules: rules, fault configs, the freeze config and
+replay sets reach an instance only through the document it polls. manteion calls zeus to start and
+stop load, and dials an instance's address only to read its status and its cache-box fidelity
+counters. The UI calls manteion's API.
+
+## How an experiment runs
+
+An experiment is an ordered list of phases. A recording phase (`persist_cache`) drives a workflow
+through zeus while the atropos instances record their egress HTTP responses and send them to
+manteion as NDJSON batches, accounted per `(experiment, phase)`. The phase ends with a drain
+barrier: every expected instance has to flush and report its counts before the phase completes.
+
+A phase with `frozen_services` turns that recording into an immutable replay-set artifact. The
+frozen service's instances pull the artifact, verify it and commit it before any load starts.
+While the phase runs, their egress is answered from the replay set, and a miss fails closed with a
+counted synthetic 503. No live call is made in its place. When the phase completes, manteion pulls
+each instance's per-phase counters and stores a verdict: `VALID`, `VALID_WITH_WARNINGS` or
+`INVALID`. The verdict checks replay misses, an uncommitted preload, a degraded baseline
+recording, missing telemetry and the recording's collision rate (a warning above 1%). An `INVALID`
+verdict is stored and refuses nothing.
+
+## Build and run
+
+Requirements: Go 1.27.3 or newer (`go.mod`), Postgres, and a checkout of atropos-go.
+
+`go.mod` requires `git.ucsc.edu/microfaults/atropos-go` and replaces it with `../atropos-go`, so
+the build reads atropos from a sibling directory and never from the network:
+
+```
+<parent>/
+  atropos-go/
+  manteion-go/
+```
+
+The version on the `require` line is not what gets built; the sibling checkout is. To build
+against a checkout somewhere else, use a `go.work` file (it is git-ignored) whose `go` line is at
+least 1.27.3. `internal/faultcatalog` validates fault parameters through atropos's `faultparams`
+package, so which fault types the API accepts depends on the atropos revision you build against.
+
+```bash
+docker compose up -d postgres   # postgres:18-alpine on localhost:5432, user/password/db "manteion"
+go build ./...
+CACHE_DIR=/tmp/manteion-cache go run ./cmd/manteion
+```
+
+manteion migrates the database when it starts and listens on `:9090`. It exits at start-up if
+`CACHE_DIR` is not writable, and the default `/var/cache/manteion` usually is not on a
+workstation. The defaults for zeus and Prometheus are in-cluster service names; set `ZEUS_URL` and
+`PROMETHEUS_URL` to run phases locally.
+
+The schema is at epoch 2. Migrations in `internal/db/migrations.go` are append-only, and `Migrate`
+refuses a database whose history it does not recognize. Resetting means dropping the database.
+
+The `Dockerfile` expects the parent directory as its build context, with the two checkouts named
+`atropos-go` and `manteion-go`.
+
+## Tests
+
+```bash
+make verify        # go build, gofmt -l (fails on output), go vet, go test
+go test -race ./...
+make integration   # MANTEION_INTEGRATION=1 MANTEION_TEST_DB=1 go test -count=1 -timeout 300s -p 1 ./...
+```
+
+Plain `go test ./...` passes while skipping every database-backed test, so a green run without
+Postgres says little about the store, the orchestrator, the demo or most of the API handlers. The
+database suites are gated by `MANTEION_INTEGRATION=1`; some tests in `internal/api`,
+`internal/demo`, `internal/orchestrator` and `internal/store` also need `MANTEION_TEST_DB=1`.
+`make integration` sets both.
+
+The tests connect to `MANTEION_DATABASE_URL`, or to the compose database when it is unset. Keep
+`-p 1`: the packages share one database, and each test's cleanup truncates every table.
+
+`make openapi` regenerates `docs/swagger.yaml` and `docs/swagger.json` from the handler
+annotations, and `make openapi-check` fails if the committed spec differs from the regenerated
+one. Both need `swag` v2.0.0-rc6, built with the Go version in `go.mod` or newer, and python3 with
+PyYAML; the Makefile header has the install notes.
+
+## Continuous integration
+
+`.github/workflows/ci.yml` runs on [Blacksmith](https://www.blacksmith.sh) runners for every pull
+request and every push to `main` or `develop`. Each job checks this repository out as
+`manteion-go/` beside `atropos-go/`, at the atropos commit named by `ATROPOS_REF` in the workflow.
+That commit is the one the tests are known to pass against: `internal/faultcatalog` has a test
+that every fault type in atropos's `faultparams` has a catalog entry, so a newer atropos can fail
+it until the catalog is extended.
+
+The jobs are `verify` (`make verify`), `race` (`go test -race`), `integration` (`make integration`
+against a `postgres:18-alpine` service container), `openapi` (`make openapi-check`) and `image`,
+which builds the `Dockerfile` and pushes nothing. `image` is skipped for pull requests from forks
+because it writes to a shared layer cache. Actions are pinned by commit and Dependabot proposes
+the updates.
+
+## Configuration
+
+Everything is read from the environment in `cmd/manteion/main.go`.
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `MANTEION_ADDR` | `:9090` | Listen address of the operator API |
+| `MANTEION_DATABASE_URL` | `postgres://manteion:manteion@localhost:5432/manteion?sslmode=disable` | Postgres DSN |
+| `ZEUS_URL` | `http://archer:8080` | zeus base URL |
+| `PROMETHEUS_URL` | `http://prometheus:9090` | Prometheus instant-query client |
+| `MANTEION_LOKI_URL` | `http://loki:3100` | Loki base URL for OPA harness inputs |
+| `CACHE_DIR` | `/var/cache/manteion` | NDJSON cache store root; must be writable |
+| `CORS_ALLOWED_ORIGINS` | `*` | Value of `Access-Control-Allow-Origin` on the operator API |
+| `MANTEION_CONVERGE_TIMEOUT` | `30s` | Convergence barrier: how long a phase entry or resume waits for every alive instance to observe its bump (and hold a frozen service's replay set committed) before failing; exit and drain wait as long and only log. Must be a positive duration of at most 1 h (start-up refuses anything else). The HTTP write timeout is 2 × this + `MANTEION_DRAIN_TIMEOUT` + 30 s, so a stop that waits out a drain barrier and an exit wait still gets its answer |
+| `MANTEION_DRAIN_TIMEOUT` | `30s` | Drain-barrier wait before gap classification. Must be a positive duration of at most 1 h (start-up refuses anything else) |
+| `MANTEION_POLL_INTERVAL` | `15s` | How often a running phase's poller asks zeus whether its runs and attacks have ended; the phase ends at the first tick after they have. It applies to every experiment, the demo's and operators' alike. Must be a positive duration of at most 1 m (start-up refuses anything else) |
+| `MANTEION_ZEUS_DATASET_ID` | (none) | Fallback zeus dataset for phase workflows that name no dataset of their own |
+| `MANTEION_ALLOW_DEGRADED_BASELINE` | `false` | Permit frozen phases over a degraded baseline recording |
+| `MANTEION_POLICY_ENGINE` | `off` | `rego` (or `on`) starts the OPA harness; `threshold` starts the frozen PromQL loop; any other value starts no engine (an unknown one is logged). Demo mode refuses to start beside `rego`, `on` or `threshold` |
+| `MANTEION_SDK_PURGE_ENABLED` | `false` | `true` purges instances that have been dead for more than 10 minutes |
+| `MANTEION_DEMO` | `false` | `true` starts the public demo (`internal/demo`) on a second listener with its own seven routes |
+| `MANTEION_DEMO_ADDR` | `:8090` | The demo listener's address, `host:port` with a numeric port |
+| `MANTEION_DEMO_EDGE_SECRET` | (none) | Required in demo mode: what the edge sends in `X-Demo-Edge-Secret`. 32 to 512 printable ASCII characters, no whitespace; never logged |
+| `MANTEION_DEMO_RUN_CAP` | `5m` | Demo mode: the watchdog from a run's pickup to its forced end, 30 s to 15 min |
 
 ## Packages
 
 | Package | Role |
 |---|---|
-| `internal/model/` | Domain types + `Validate()`; `enums.go` is the Go source of truth for the PG enum vocabularies. |
-| `internal/store/` | Postgres repositories (pgx). CAS phase/experiment transitions live here (`TransitionPhase` with explicit from-sets). |
-| `internal/db/` | Pool init + append-only migrations. **Schema epoch 2**: `Migrate` refuses a database whose history it doesn't recognize — resetting means dropping the database. |
-| `internal/orchestrator/` | The experiment FSM. `enterPhase`: replay-set artifacts for a frozen phase (built from the baseline recording and assigned to `(phase, service)` on a fresh start, re-read on a resume) → one generation bump per service the phase touches → convergence barrier (every alive instance observes the bump and, on a frozen service, holds the assigned replay set committed, within `MANTEION_CONVERGE_TIMEOUT`; a timeout fails the phase naming the lagging instances, suspect (`stale`) ones are named but not waited on, and a frozen service with no alive instance fails it at once) → workflow materialization → zeus runs + additive attacks → poller. Nothing is pushed to instances: rules, freeze config and replay sets reach them through their polls. `finishPhase`: the single terminal path — CAS `running→draining→completed` for recording phases (drain barrier); stop load and pull the fidelity snapshots while the phase still holds its status (its frozen instances still hold the replay set), then the terminal CAS, the verdict, the exit bump that thaws and a non-fatal wait, harvest exactly once, then experiment advance. A pause, a drain and a terminal transition read the phase's drivers and cancel its poller inside the critical section of their status CAS and stop that snapshot outside it, so a resume landing meanwhile keeps its own load; the terminal winner sweeps once more after its CAS, so load an entry started during a stop is stopped too. The entry that starts the load records the phase's fault events (freeze, rules) unless an earlier entry of the phase already did. Every transition (enter, pause, drain, finish) bumps the generation of each service the phase touches. Phase-level pause (experiment pause is derived; a paused phase's rules, cache-box role, freeze config and replay set leave the desired state until resume, which bumps and waits like an entry and leaves the phase paused if the fleet does not converge); `Recover` reconciles crash state at startup. |
-| `internal/orchestrator/{drain,verdict,admission}.go` | Drain barrier + gap classification, per-phase verdict from W6 snapshots, refusal of overlapping concurrent experiments (the SDK is single-tenant). |
-| `internal/cachestore/` | NDJSON cache store: batch dedup on `(instance, epoch, batch_seq)`, per-key accounting, collision stats, drain-report ledger, W5 checksum. |
-| `internal/desired/` | Desired-state materializer (protocol v1): per-service generations (`service_generations`; a bump wakes held long-polls and SSE subscribers) and `Materializer`, which builds each `(service, instance)` document from the database — phase-aware rules, active fault configs, the synthesized cache-box rule, and `freeze_cfg` and `replay_set`, derived from the running phase that freezes the service and the artifact assigned to its `(phase, service)` (`PhaseSources`) — filtered by the instance's capabilities (a host without a cache-box gets neither of those two), with ETag `"<sha256[:16]>"`: the content hash alone (the generation rides `X-Atropos-Generation` and the body's `version`), so a bump that leaves an instance's document unchanged keeps its ETag. Every input change bumps the generation except, in plan 1: a fault config's time-based expiry, which changes the document before the reaper's bump (`docs/long-running-faults.md`); a fault-spec edit (`PUT /api/v1/faults/specs/{id}`); attaching or detaching a phase's rules (`AttachPhaseRules` on experiment and phase create, `UpdatePhase` on a phase edit: a standalone rule attached to a pending phase goes dark, a detached one live again); and deleting a phase or an experiment (the delete cascades to `phase_rules`). Their content hash still moves: a non-held poll sees them at once, a held one when its wait elapses or the next bump arrives, so within one wait. |
-| `internal/atrocontrol/` | SDK fleet reader: instance status over the admin endpoints (`StatusByService`), W6 fidelity pulls (`FetchFidelity`, the drain fallback and the verdict) and the live registered instances of a service (`InstancesForService`, read by the convergence barrier and the drain gate). It pushes nothing: rules, faults, the freeze and replay sets reach an instance through the desired state it polls. Liveness filter is `FilterLive` — `stale` (slow-polling) pods are live and owe drain records; only `dead` is excluded. The convergence barrier waits on `alive` instances only and names `stale` ones as suspect. |
-| `internal/atropos/` | HTTP client for individual SDK instances' admin endpoints: status reads (rules, fault, cache-box stats) and fidelity snapshots. Its write methods (rules, fault, delay, clear, staged preload) have no caller outside its tests since the push paths were removed. |
-| `internal/zeus/` | HTTP client for zeus (workflows, runs, attacks, datasets). |
-| `internal/ruleconv/` | Rule → wire compilation. Wire structs (`CompiledRule`, `FaultRequest`, `DelayRequest`) are **imported from atropos-go** — one contract, two repos; the poll, register and status bodies are atropos-go's own `RuleSync`, `RegisterResponse` and `StatusReport` (`internal/api/sdk_wire.go`), so a shape drift fails the build; `model.ReplaySetRef` stays the persistence type and converts at that boundary. Cache-box rules reach an instance two ways. The orchestrator's own is **synthesized per running phase** (`SynthesizeCacheBoxRule`), never stored. A user-authored one (`action.type: cachebox`) compiles with the context (experiment, phase, key strategy) of the running phase it is served through, so what it records and replays belongs to that phase: `RuleRepo.ForService` names the phase (`model.Rule.ServedPhaseID`/`ServedExperimentID`, never on the wire: the first running phase the rule is attached to, in `ListRunningPhases` order) and the key strategy is the rule's own. A rule attached to no phase compiles without a context. It must key like the frozen-service config of its service anywhere in the experiment — the same resolved key strategy, and no `key_headers` on that config, since the rule carries none (`model.ValidateCacheBoxStrategyAgreement`): checked when it is attached (creating a plan, adding or editing a phase) and again when the experiment or a phase starts, 422 `validation` naming the rule; a phase the scheduler reaches with a disagreeing rule fails with that reason. |
-| `internal/api/` | HTTP server; one handler file per domain group. Swagger covers a subset of routes — the code is authoritative. |
-| `internal/faultcatalog/` | Fault vocabulary + typed param validation backed by `atropos-go/faultparams`. |
-| `internal/opaharness/` | OPA harness: Rego policies over Prometheus/Loki inputs that mutate rules through the rule repo (`MANTEION_POLICY_ENGINE=rego`); see `docs/opa-harness.md`. |
-| `internal/logql/` | Loki instant metric-query client (harness inputs). |
-| `internal/demo/` | Public demo mode (`MANTEION_DEMO=true`): a queue of runs of a compiled-in scenario catalog, one at a time, each three 40 s phases (`baseline`, `memory`, `cpu`), with health, state, the catalog, run views and an event stream on a second listener of its own (see "Demo API"). |
-| `internal/policy/` | Frozen PromQL threshold loop, reachable only as `MANTEION_POLICY_ENGINE=threshold`. Acts through rule CRUD: `push_rules` enables the listed rules, `clear_rules` disables the service's enabled ones, each update bumping the service's generation in-tx. |
+| `cmd/manteion` | The binary: configuration, wiring, start-up and shutdown order. |
+| `internal/model` | Domain types and their `Validate()`. `enums.go` is the Go source of the Postgres enum labels; a test in `internal/store` pins the two together. |
+| `internal/store` | Postgres repositories (pgx). Phase and experiment status changes are compare-and-set transitions here (`TransitionPhase`). |
+| `internal/db` | Pool set-up and the append-only migrations. |
+| `internal/orchestrator` | Runs phases. Entering a phase builds or re-reads the replay-set artifacts of a frozen phase, bumps the generation of each service the phase touches, waits for the fleet to converge, then starts the zeus runs and attacks and a poller. Finishing one runs the drain barrier for a recording phase, stops the load, pulls fidelity snapshots, stores the verdict and harvests results. Also here: phase pause and resume, admission (overlapping concurrent experiments are refused) and `Recover`, which reconciles in-flight state at start-up before the API listens. |
+| `internal/cachestore` | NDJSON cache store: batch dedup, per-key accounting, collision stats, the drain-report ledger and the replay-set checksum. |
+| `internal/desired` | Desired state. Keeps a generation per service (`service_generations`; a bump wakes held long-polls and SSE subscribers) and materializes each instance's document from the database: rules, active fault configs, the synthesized cache-box rule, `freeze_cfg` and `replay_set`, filtered by the instance's capabilities. |
+| `internal/atrocontrol` | Fleet reader: instance status by service, fidelity pulls, and the live instances of a service. It pushes nothing. `stale` instances count as live; only `dead` ones are excluded. |
+| `internal/atropos` | HTTP client for one instance's admin endpoints. Read-only: `GetRules`, `GetFault`, `GetCacheBoxStats`, `GetCacheBoxFidelity`. |
+| `internal/zeus` | HTTP client for zeus. |
+| `internal/ruleconv` | Compiles stored rules to the wire. The wire structs are imported from atropos-go, so a change of shape there fails this build. The orchestrator's own cache-box rule is synthesized for each running phase (`SynthesizeCacheBoxRule`) and never stored. |
+| `internal/api` | The operator HTTP server, one handler file per group of routes. |
+| `internal/faultcatalog` | Fault vocabulary and typed parameter validation, backed by atropos-go's `faultparams`. |
+| `internal/opaharness` | OPA harness: Rego policies over Prometheus and Loki inputs that change rules through the rule repository (`MANTEION_POLICY_ENGINE=rego`). See `docs/opa-harness.md`. |
+| `internal/policy` | The older PromQL threshold loop, frozen, reachable only as `MANTEION_POLICY_ENGINE=threshold`. |
+| `internal/promql`, `internal/logql` | Prometheus and Loki query clients. |
+| `internal/conditions` | Metric condition evaluation shared by the policy engine and the orchestrator. |
+| `internal/id` | Mints entity ids of the form `{prefix}-{uuidv7}`. |
+| `internal/demo` | Public demo mode; see "Demo mode". |
+| `internal/testutil`, `internal/atropostest` | Test helpers: the test database, a fake zeus, and real atropos admin surfaces for tests. |
+| `tools/expctl` | A Python driver that creates and runs an experiment from one YAML file. Its README and example configs were written for an earlier deployment and still name its hosts. |
 
-## Wire contracts (shared with atropos-go)
+## API
 
-- **Poll** — `GET /api/v1/sdk/rules?service=&instance_id=&version=&wait=` with `If-None-Match`:
-  records `version` (the generation the instance holds) as its `observed_generation`, then answers
-  200 with the **full desired state** — `version` is the per-service generation, `etag` is the
-  content hash alone (`"<sha256[:16]>"`, never the generation), plus `rules`, `active_faults`,
-  `freeze_cfg`, `replay_set` — or 304 when `If-None-Match` names the current ETag; both carry
-  `ETag` and `X-Atropos-Generation`. With `wait` (seconds, ≤ 60) the poll is held only when
-  `version` is the current generation and the ETag matches, until the service's generation moves
-  or the wait elapses (a long-poll), then re-materialized; a matching ETag with an older `version`
-  is answered 304 at once with the current generation, which the instance adopts without
-  re-applying. The document is filtered by the instance's capabilities; an empty rule array is
-  authoritative (clears SDK rules and triggers the drain tracker). An `instance_id` manteion does
-  not know (deregistered, purged, a database reset) is answered 404, on which the SDK registers
-  again; a poll without `instance_id` gets the unfiltered document.
-- **Register** — `POST /api/v1/sdk/register`: instance identity, published routes, `host` and
-  `capabilities`; the response is `status` plus the materialized desired state (the 200 poll body),
-  filtered by the advertised capabilities. Re-registering with other capabilities bumps the
-  generation.
-- **Status** — `POST /api/v1/sdk/status`: the instance's report after every apply and on each
-  replay-set state change (`applied_generation`, `etag`, unsupported rules, errors, replay-set
-  id/state), a full snapshot stored on the instance row (`observed_*`, `replay_set_*`), except
-  that a report never lowers `observed_generation` (the poll is its authoritative writer).
-- **Ingest** — `POST /api/v1/cache/ingest`: recorded-entry batches, deduped by
-  `(experiment, phase, instance, epoch, batch_seq)`; stays open while the phase drains. `epoch` is
-  the instance's start time in unix nanoseconds: a restarted instance restarts `batch_seq` at 1
-  under a new one, so it never collides with its previous process's batches. A body without
-  `epoch` is `0` (old clients) and keeps the old key.
-- **Drain** — `POST /api/v1/sdk/cachebox/drain`: per-`(experiment, phase)` instance report; the
-  barrier compares manteion-received counts against SDK-recorded counts, with a W6 fidelity-pull
-  fallback for lost reports.
-- **Replay sets** — immutable NDJSON artifacts at `GET /api/v1/cache/artifacts/{id}` (`HEAD`,
-  `Range`), pulled by the instance when the poll's `replay_set` names one (id, the
-  `(experiment, phase)` pair, count, W5 digest); the instance stages, verifies and commits the set
-  and reports its state, which the convergence barrier reads (W5 implementation pinned to an
-  identical cross-repo test vector in both repos).
-- **Kill switch** — `POST /api/v1/sdk/instances/{id}/kill-switch` disables every enabled rule of the
-  instance's service and cancels its active fault configs, then bumps the generation once when it
-  changed anything. It ends no phase: a running phase's synthesized cache-box rule, `freeze_cfg`
-  and `replay_set` stay in the service's document until that phase stops.
-- **SSE** — `GET /api/v1/sdk/events?service=`: `rules_changed` with data `{"generation":G}` on every
-  generation change (orchestrator transitions included) nudges the instance to poll at once; the
-  long-poll is primary.
+All operator routes are registered in `internal/api/server.go`, under `/api/v1` except the two
+root health probes. There is no authentication on this listener.
 
-## HTTP surface (grouped)
+| Group | Routes |
+|---|---|
+| Health | `/healthz`, `/readyz` (also under `/api/v1`), `/api/v1/status` |
+| Rules | CRUD on `/rules` |
+| Faults | CRUD on `/faults/specs`; create, read and delete on `/faults/compositions`; `/faults/catalog`; long-running fault configs on `/faults/configs` with `/{id}/fire` and `/{id}/cancel` |
+| Workflows | CRUD on `/workflows`, plus `/{id}/validate` and `/{id}/runs`; `/catalog/endpoints` lists the routes registered instances have published |
+| Experiments | CRUD on `/experiments`; `POST /{id}/start`, `/pause`, `/resume`, `/cancel`, `/stop`; `GET /{id}/results` |
+| Phases | Under an experiment: create, read, update, delete, `/start`, `/stop`, `/results`. Flat: `GET /phases`, `/phases/{phaseId}`, `/phases/{phaseId}/faults`, and `POST /phases/{phaseId}/pause`, `/resume`, `/stop` |
+| Policies | Threshold policies on `/policies`; OPA policies on `/opa/policies` with `/{id}/decisions` and `/{id}/evaluate` |
+| SDK | `/sdk/register`, `/sdk/instances`, `/sdk/instances/{id}/kill-switch`, `/sdk/rules`, `/sdk/status`, `/sdk/init`, `/sdk/events`, `/sdk/cachebox/drain` |
+| Cache | `/cache/ingest`, `/cache/entries`, `/cache/artifacts/{id}` |
+| Zeus proxy | `/zeus/workflows`, `/zeus/runs` and `/zeus/datasets` pass through to zeus. Attacks are not proxied; the orchestrator manages them |
 
-Health (`/healthz`, `/readyz`, `/api/v1/status`) · Rules CRUD · Fault specs / compositions CRUD ·
-Fault catalog · SDK (register / instances / rules / status / init / events) · Experiments
-(CRUD + start/pause/resume/cancel/stop + results, nested phases with the same verbs) · Phases
-run-details (`GET /api/v1/phases[/{id}[/faults]]`, `POST .../pause|resume|stop` — a "run" in the UI
-sense is a phase; start, resume, pause, cancel and stop run detached from the request, and a phase
-start or resume whose fleet does not converge is 504 `not_converged`) · Cache (ingest, drain,
-artifacts) · OPA policies (`/api/v1/opa/policies` CRUD, `/{id}/decisions`,
-`/{id}/evaluate?apply=`) · Zeus proxy (`/api/v1/zeus/*` — workflows, runs,
-datasets pass through; attacks are orchestrator-managed, not proxied).
+The OpenAPI spec in `docs/swagger.yaml` covers part of this: health, rules, fault specs,
+compositions and the catalog, the SDK routes except the drain report, cache ingest and artifacts,
+and the OPA policies. The experiment and phase handlers carry no swag annotations, and neither do
+fault configs, workflows, the threshold policies, the zeus proxy or the demo routes. For those the
+code is the reference.
 
-## Demo API
+A phase start or resume whose fleet does not converge answers 504 `not_converged`. Experiment
+start answers 202.
 
-With `MANTEION_DEMO=true` a second listener (`MANTEION_DEMO_ADDR`) serves seven routes and nothing
-else. They are not in `docs/swagger.*`; `internal/demo/contract.go` is the reference for their JSON.
-Every response carries `Cache-Control: no-store` and, but for the event stream, is JSON; an error
-is `{"error":<code>}`.
+### What an atropos instance uses
+
+These contracts are shared with atropos-go, and the register, poll and status bodies are
+atropos-go's own types.
+
+- Register, `POST /api/v1/sdk/register`: instance identity, published routes, `host` and
+  `capabilities`. The 201 response is `status` plus the materialized desired state (the same body
+  a 200 poll carries), filtered by the advertised capabilities. Re-registering with other
+  capabilities bumps the service's generation.
+- Poll, `GET /api/v1/sdk/rules?service=&instance_id=&version=&wait=` with `If-None-Match`: records
+  `version` (the generation the instance holds) as its `observed_generation`, then answers 200
+  with the full desired state, or 304 when `If-None-Match` names the current ETag. In the body,
+  `version` is the per-service generation and `etag` the content hash alone
+  (`"<sha256[:16]>"`, never the generation), next to `rules`, `active_faults`, `freeze_cfg` and
+  `replay_set`. Both answers carry `ETag` and `X-Atropos-Generation`. With `wait` (seconds, at
+  most 60) the poll is held only when `version` is the current generation and the ETag matches,
+  until the service's generation moves or the wait elapses, and is then re-materialized. A
+  matching ETag with any other `version` is answered 304 at once with the current generation,
+  which the instance adopts without re-applying. An `instance_id` manteion does not know
+  (deregistered, purged, a database reset) is answered 404, on which the SDK registers again. A
+  poll without `instance_id` gets the unfiltered document.
+- Status, `POST /api/v1/sdk/status`: the instance's report after every apply and on each
+  replay-set state change (`applied_generation`, `etag`, unsupported rules, errors, replay-set id
+  and state). It is stored on the instance row as a full snapshot, except that a report never
+  lowers `observed_generation`; the poll is its authoritative writer.
+- Events, `GET /api/v1/sdk/events?service=`: server-sent `rules_changed` events with data
+  `{"generation":G}` on every generation change. They nudge an instance to poll at once. The
+  long-poll is the primary path.
+- Ingest, `POST /api/v1/cache/ingest`: batches of recorded entries, accepted while the phase is
+  running or draining and deduped on `(experiment, phase, instance, epoch, batch_seq)`. `epoch` is
+  the instance's start time in unix nanoseconds, so a restarted instance, starting `batch_seq`
+  over at 1, never collides with its previous process's batches. A body without `epoch` is
+  epoch 0.
+- Drain, `POST /api/v1/sdk/cachebox/drain`: an instance's report for one `(experiment, phase)`.
+  The barrier compares the counts manteion received with the counts the SDK recorded, and falls
+  back to a fidelity pull when a report is lost.
+- Replay sets, `GET /api/v1/cache/artifacts/{id}` (also `HEAD` and `Range`): immutable NDJSON
+  artifacts. The instance pulls one when the poll's `replay_set` names it, then stages, verifies
+  and commits it and reports its state, which the convergence barrier reads.
+- Kill switch, `POST /api/v1/sdk/instances/{id}/kill-switch`: disables every enabled rule of the
+  instance's service (the whole service, not that one instance) and cancels its active fault
+  configs, then bumps the generation once if it changed anything. It ends no phase: a running
+  phase's synthesized cache-box rule, `freeze_cfg` and `replay_set` stay in the service's document
+  until that phase stops.
+
+Some changes alter a document without bumping the generation: a fault config's time-based expiry
+(until the reaper's bump), a fault-spec edit, attaching or detaching a phase's rules, and deleting
+a phase or an experiment. A poll that is not held sees them at once. A held poll sees them when
+its wait ends.
+
+## Demo mode
+
+`MANTEION_DEMO=true` starts `internal/demo`: a queue of runs of a compiled-in scenario catalog,
+one run at a time, each of three 40 s phases (`baseline`, `memory`, `cpu`). It serves seven routes
+on a second listener (`MANTEION_DEMO_ADDR`) and nothing else. None of the operator API is
+reachable there, and the demo routes are not on the operator listener. They are not in
+`docs/swagger.*`; `internal/demo/contract.go` is the reference for their JSON. Every response
+carries `Cache-Control: no-store` and, but for the event stream, is JSON; an error is
+`{"error":<code>}`.
 
 - Reads, 120 a minute per client: `GET /api/v1/demo/health`, `/state`, `/scenarios`,
   `/runs/recent`, `/runs/{id}`, `/runs/{id}/events` (server-sent events).
-- `POST /api/v1/demo/runs` queues a run; it needs `X-Demo-Edge-Secret`, and answers 201
-  `{"run_id","status","position"}`.
+- `POST /api/v1/demo/runs` queues a run. It needs `X-Demo-Edge-Secret` (403 without it) and
+  answers 201 `{"run_id","status","position"}`.
+- `X-Demo-Client` is honoured only on a request that also carries a valid edge secret. Every other
+  request counts as one shared client.
 - `GET /scenarios` lists the catalog in order: each scenario's `id`, `title`, `description`,
   `default` (exactly one is), `workload` (`workflow`, `dataset`, `description`) and three
   `phases` (`name`, `duration_s`, and on a fault phase `fault`, `target`, `intensity`; never a
@@ -121,95 +266,50 @@ is `{"error":<code>}`.
   queues nothing and counts nothing against the client: another key, the key twice, a value that
   is not a string (`null` included), an unknown or empty id, anything after the object, a body
   that is not JSON or not UTF-8, or one over 1 KiB.
-- A run carries `scenario` (its id) and three phases, `baseline`, `memory` and `cpu`, 40 s each.
-  A fault phase carries `fault` (`memory` or `cpu`), `target`, `intensity`, and, once it has
-  completed, `measure` and `fault_observed`. `measure` is `{"metric","value","baseline"}`, from
-  the target's own process metrics in Prometheus: for the memory phase, its resident memory in bytes
-  (`target_memory_bytes`), the peak during the phase (`value`) and the lowest during the baseline
-  phase (`baseline`), so a previous run's memory still being released during the baseline does not
-  hide the rise; for the cpu phase, its CPU in cores (`target_cpu_cores`) over the phase and over
-  the baseline phase. Each figure is read over its phase's own window, however late after the
-  phase's end it is read (PromQL `offset`). `fault_observed` is true when the rise reaches a fixed
-  threshold (6694502 bytes for memory, 0.0503 cores for CPU), false when it does not, and null when
-  either figure is missing (a failed or empty query, or a phase's end read more than 300 s after
-  its time); a missing figure never fails the run. The figures are not stored: a run read after a
-  restart shows them, and `fault_observed`, as null. The event stream's `sample` frames also carry
-  the running phase's target's `target_cpu_cores` and `target_memory_bytes`.
+- A run carries `scenario` (its id) and its three phases. A fault phase carries `fault` (`memory`
+  or `cpu`), `target`, `intensity`, and, once it has completed, `measure` and `fault_observed`.
+  `measure` is `{"metric","value","baseline"}`, from the target's own process metrics in
+  Prometheus. For the memory phase it is resident memory in bytes (`target_memory_bytes`): the
+  peak during the phase (`value`) and the lowest during the baseline phase (`baseline`), so a
+  previous run's memory still being released during the baseline does not hide the rise. For the
+  cpu phase it is CPU in cores (`target_cpu_cores`) over the phase and over the baseline phase.
+  Each figure is read over its phase's own window, however late after the phase's end it is read
+  (PromQL `offset`).
+- `fault_observed` is true when the rise reaches a fixed threshold (6694502 bytes for memory,
+  0.0503 cores for CPU), false when it does not, and null when either figure is missing (a failed
+  or empty query, or a phase's end read more than 300 s after its time). A missing figure never
+  fails the run. The figures are not stored: a run read after a restart shows them, and
+  `fault_observed`, as null.
+- The event stream's `sample` frames also carry the running phase's target's `target_cpu_cores`
+  and `target_memory_bytes`.
 
-## Environment
+## Deployment
 
-| Variable | Default | Purpose |
-|---|---|---|
-| `MANTEION_ADDR` | `:9090` | Listen address |
-| `MANTEION_DATABASE_URL` | `postgres://manteion:manteion@localhost:5432/manteion?sslmode=disable` | Postgres DSN |
-| `ZEUS_URL` | `http://archer:8080` | zeus base URL |
-| `PROMETHEUS_URL` | `http://prometheus:9090` | Prometheus instant-query client |
-| `MANTEION_LOKI_URL` | `http://loki:3100` | Loki base URL for harness inputs |
-| `CACHE_DIR` | `/var/cache/manteion` | NDJSON cache store root |
-| `MANTEION_CONVERGE_TIMEOUT` | `30s` | Convergence barrier: how long a phase entry or resume waits for every alive instance to observe its bump (and hold a frozen service's replay set committed) before failing; exit and drain wait as long and only log. Must be a positive duration of at most 1 h (startup refuses anything else). The HTTP write timeout is 2 × this + `MANTEION_DRAIN_TIMEOUT` + 30 s, so a stop that waits out a drain barrier and an exit wait still gets its answer |
-| `MANTEION_DRAIN_TIMEOUT` | `30s` | Drain-barrier wait before gap classification. Must be a positive duration of at most 1 h (startup refuses anything else) |
-| `MANTEION_POLL_INTERVAL` | `15s` | How often a running phase's poller asks zeus whether its runs and attacks have ended; the phase ends at the first tick after they have. It applies to every experiment, the demo's and operators' alike (the lab's manifest sets `2s`). Must be a positive duration of at most 1 m (startup refuses anything else) |
-| `MANTEION_ALLOW_DEGRADED_BASELINE` | `false` | Permit isolation phases over a degraded baseline recording |
-| `MANTEION_POLICY_ENGINE` | `off` | `rego` (or `on`) starts the OPA harness; `threshold` the frozen PromQL loop; any other value starts no engine (an unknown one is logged). Demo mode refuses to start beside `rego`, `on` or `threshold`, and accepts `off` or an unknown value |
-| `MANTEION_SDK_PURGE_ENABLED` | `false` | Dead-instance purge sweep |
-| `MANTEION_DEMO` | `false` | `true` starts the public demo (`internal/demo`) on a second listener with its own seven routes |
-| `MANTEION_DEMO_ADDR` | `:8090` | The demo listener's address, `host:port` with a numeric port |
-| `MANTEION_DEMO_EDGE_SECRET` | (none) | Required in demo mode: what the edge sends in `X-Demo-Edge-Secret`. 32 to 512 printable ASCII characters, no whitespace; never logged |
-| `MANTEION_DEMO_RUN_CAP` | `5m` | Demo mode: the watchdog from a run's pickup to its forced end, 30 s to 15 min |
+The lab is a single-node k3s cluster. The manifests in `kubernetes-manifests/` (manteion and a
+`postgres:17-alpine`, namespace `faults-lab`) are deployed only through service-beds'
+`scripts/lab-up.sh`, which builds the image, loads it onto the node and sets its tag. A direct
+`kubectl apply -k kubernetes-manifests` deploys an untagged image that cannot be pulled.
 
-## SDK dependency
+The manifest sets `MANTEION_ADDR=:8080`, which is why other repositories address manteion as
+`manteion:8080`, and `MANTEION_POLL_INTERVAL=2s`. It also turns demo mode on and requires the
+Secret `manteion-demo-edge`, which `lab-up.sh` creates first through service-beds'
+`scripts/lab-demo-secret.sh`. Without the Secret the pod stays in `CreateContainerConfigError`.
+`skaffold.yaml` is kept from an earlier deployment and is not a working deploy path.
 
-manteion requires `git.ucsc.edu/microfaults/atropos-go` **by tag** (see `go.mod`) with no
-`replace` directive: builds are hermetic everywhere, including the VM image build
-(`GOPRIVATE=git.ucsc.edu/*`; the Docker context is this repo alone). For local cross-repo
-development against a sibling checkout, use an uncommitted workspace file:
+Deploying a binary with a newer schema epoch over an old database requires dropping the
+`manteion` database first; the binary migrates again at start-up.
 
-```bash
-go work init . ../atropos-go   # never commit go.work
-```
+## Further reading
 
-**Desired state v1.** manteion pushes nothing to SDK instances: entry assigns the replay-set
-artifacts, bumps each service once and waits for the fleet to converge, exit bumps after the
-fidelity verdict, and the opt-in policy engine enables and disables rules through rule CRUD
-(`docs/plans/2026-10-30-desired-state-manteion-2-orchestrator.md`).
+- `AGENTS.md`: known gaps between what the code suggests and what it does (phase-level routes that
+  bypass admission, what is lost on a restart, deletes that tear nothing down).
+- `docs/long-running-faults.md`, `docs/opa-harness.md`, `docs/sdk-liveness.md`.
+- `docs/decisions/`: the policy-engine freeze, the OPA harness, no multitenancy.
+- `docs/plans/` holds executed plans, kept as history. `docs/2026-06-wiring-audit.md` and
+  `docs/architecture-diagram.html` predate the pull-based protocol and still draw pushes.
 
-## Development
+manteion is the control plane described in Part II of the UCSC master's project report *Safe
+Evolution and Interventional Fault Attribution in Microservice Meshes* (2026). The expctl configs
+of the report's experiments are in `tools/expctl/examples/` (`exp12-dose`, `exp13-blackhole`).
 
-```bash
-docker compose up -d postgres          # postgres:17-alpine
-go build ./... && go vet ./...
-go test -race ./...                    # unit tests
-
-# DB-gated integration suites (store, orchestrator, api) — need BOTH gates and -p 1
-# (the suites share one Postgres and truncate tables between tests):
-MANTEION_INTEGRATION=1 MANTEION_TEST_DB=1 go test -p 1 ./...
-# or: make integration
-
-go run ./cmd/manteion
-```
-
-Deploy: the manifests in `kubernetes-manifests/` are deployed only through service-beds'
-`scripts/lab-up.sh`, which builds the image, loads it onto the lab box and sets its tag, into
-namespace `faults-lab`. A direct `kubectl apply -k kubernetes-manifests` deploys an untagged
-image that cannot be pulled. The manifest also turns demo mode on and requires the Secret
-`manteion-demo-edge`, which `lab-up.sh` creates first (service-beds' `scripts/lab-demo-secret.sh`):
-a skaffold deploy or a direct apply without it leaves the pod in `CreateContainerConfigError`.
-The skaffold deploy on VM1 (`skaffold.yaml`) is history from the retired VMs. Remember the epoch guard: deploying a newer schema epoch over an old database
-requires dropping the `manteion` database first; the binary re-migrates on startup.
-
-## Companion repos
-
-- **atropos-go** — the in-process SDK: cache-box record/replay, fault injection, OTel; polls manteion.
-- **zeus-go** — execution plane: k6 workflow runs + vegeta attacks on command.
-- **service-beds** — the 11-service Go online-boutique mesh the instrument measures.
-- **manteion-ui** — React operator UI.
-
-Internal research project of the UCSC Faults Lab (Peter Alvaro's group). Not licensed for external use.
-
-## Project report
-
-This component is documented in the UCSC master's project report
-*Safe Evolution and Interventional Fault Attribution in Microservice
-Meshes* (Pranay Mundra, 2026) — Part II, as the control plane of the
-faults-lab instrument. The report experiments' expctl configs live in
-`tools/expctl/examples/` (exp12-dose, exp13-blackhole).
+`LICENSE` contains the Apache License 2.0.

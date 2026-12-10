@@ -1,0 +1,182 @@
+# Runs on Blacksmith runners (the blacksmith.sh GitHub App is installed on the
+# microfaults organization). Actions are pinned by commit; Dependabot moves them.
+#
+# go.mod replaces atropos-go with ../atropos-go, so every job checks this
+# repository out as manteion-go/ beside atropos-go/ at ATROPOS_REF.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main, develop]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # The atropos-go commit this tree is tested against. The fault-catalog tests
+  # fail against newer atropos commits until manteion's catalog catches up, so
+  # move this in the same change that updates the catalog.
+  ATROPOS_REF: df0886e7f662fc002fa9e353633a0b001138840e
+
+defaults:
+  run:
+    working-directory: manteion-go
+
+jobs:
+  verify:
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: manteion-go
+          persist-credentials: false
+      # Plain git, not actions/checkout: the pinned atropos commit carries a
+      # submodule link with no .gitmodules entry, which actions/checkout rejects.
+      - name: Check out atropos-go at ATROPOS_REF
+        working-directory: ${{ github.workspace }}
+        run: |
+          git init -q atropos-go
+          git -C atropos-go fetch -q --depth 1 https://github.com/microfaults/atropos-go.git "$ATROPOS_REF"
+          git -C atropos-go checkout -q FETCH_HEAD
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: manteion-go/go.mod
+          cache-dependency-path: |
+            manteion-go/go.sum
+            atropos-go/go.sum
+      # go build, gofmt -l, go vet, go test
+      - run: make verify
+
+  race:
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: manteion-go
+          persist-credentials: false
+      # Plain git, not actions/checkout: the pinned atropos commit carries a
+      # submodule link with no .gitmodules entry, which actions/checkout rejects.
+      - name: Check out atropos-go at ATROPOS_REF
+        working-directory: ${{ github.workspace }}
+        run: |
+          git init -q atropos-go
+          git -C atropos-go fetch -q --depth 1 https://github.com/microfaults/atropos-go.git "$ATROPOS_REF"
+          git -C atropos-go checkout -q FETCH_HEAD
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: manteion-go/go.mod
+          cache-dependency-path: |
+            manteion-go/go.sum
+            atropos-go/go.sum
+      - run: go test -race -count=1 ./...
+
+  # The database-backed suites, which plain go test skips.
+  integration:
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_USER: manteion
+          POSTGRES_PASSWORD: manteion
+          POSTGRES_DB: manteion
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U manteion -d manteion"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      MANTEION_DATABASE_URL: postgres://manteion:manteion@localhost:5432/manteion?sslmode=disable
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: manteion-go
+          persist-credentials: false
+      # Plain git, not actions/checkout: the pinned atropos commit carries a
+      # submodule link with no .gitmodules entry, which actions/checkout rejects.
+      - name: Check out atropos-go at ATROPOS_REF
+        working-directory: ${{ github.workspace }}
+        run: |
+          git init -q atropos-go
+          git -C atropos-go fetch -q --depth 1 https://github.com/microfaults/atropos-go.git "$ATROPOS_REF"
+          git -C atropos-go checkout -q FETCH_HEAD
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: manteion-go/go.mod
+          cache-dependency-path: |
+            manteion-go/go.sum
+            atropos-go/go.sum
+      # MANTEION_INTEGRATION=1 MANTEION_TEST_DB=1 go test -count=1 -timeout 300s -p 1 ./...
+      - run: make integration
+
+  openapi:
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: manteion-go
+          persist-credentials: false
+      # Plain git, not actions/checkout: the pinned atropos commit carries a
+      # submodule link with no .gitmodules entry, which actions/checkout rejects.
+      - name: Check out atropos-go at ATROPOS_REF
+        working-directory: ${{ github.workspace }}
+        run: |
+          git init -q atropos-go
+          git -C atropos-go fetch -q --depth 1 https://github.com/microfaults/atropos-go.git "$ATROPOS_REF"
+          git -C atropos-go checkout -q FETCH_HEAD
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: manteion-go/go.mod
+          cache-dependency-path: |
+            manteion-go/go.sum
+            atropos-go/go.sum
+      - name: Install swag and PyYAML
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq python3-yaml
+          go install github.com/swaggo/swag/v2/cmd/swag@v2.0.0-rc6
+      - run: make openapi-check
+
+  # Builds the manteion image without pushing it. The Dockerfile's context is
+  # the directory that holds manteion-go/ and atropos-go/. Layers persist on a
+  # Blacksmith sticky disk. Skipped for pull requests from forks, which should
+  # not write to that cache.
+  image:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: manteion-go
+          persist-credentials: false
+      # Plain git, not actions/checkout: the pinned atropos commit carries a
+      # submodule link with no .gitmodules entry, which actions/checkout rejects.
+      - name: Check out atropos-go at ATROPOS_REF
+        working-directory: ${{ github.workspace }}
+        run: |
+          git init -q atropos-go
+          git -C atropos-go fetch -q --depth 1 https://github.com/microfaults/atropos-go.git "$ATROPOS_REF"
+          git -C atropos-go checkout -q FETCH_HEAD
+      - uses: useblacksmith/setup-docker-builder@9657a6e02ca6445e6d6ce5ffaf370f4828dea50d # v2.4.0
+        with:
+          cache-key: manteion-go/Dockerfile
+      - uses: useblacksmith/build-push-action@9b0579bbec7a6cad2f171596c57e7ac1e7658850 # v2.3.0
+        with:
+          context: .
+          file: manteion-go/Dockerfile
+          platforms: linux/amd64
+          push: false
+          tags: manteion:ci
