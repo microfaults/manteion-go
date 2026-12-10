@@ -37,12 +37,14 @@ jobs:
         with:
           path: manteion-go
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: microfaults/atropos-go
-          ref: ${{ env.ATROPOS_REF }}
-          path: atropos-go
-          persist-credentials: false
+      # Plain git, not actions/checkout: the pinned atropos commit carries a
+      # submodule link with no .gitmodules entry, which actions/checkout rejects.
+      - name: Check out atropos-go at ATROPOS_REF
+        working-directory: ${{ github.workspace }}
+        run: |
+          git init -q atropos-go
+          git -C atropos-go fetch -q --depth 1 https://github.com/microfaults/atropos-go.git "$ATROPOS_REF"
+          git -C atropos-go checkout -q FETCH_HEAD
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: manteion-go/go.mod
@@ -60,12 +62,14 @@ jobs:
         with:
           path: manteion-go
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: microfaults/atropos-go
-          ref: ${{ env.ATROPOS_REF }}
-          path: atropos-go
-          persist-credentials: false
+      # Plain git, not actions/checkout: the pinned atropos commit carries a
+      # submodule link with no .gitmodules entry, which actions/checkout rejects.
+      - name: Check out atropos-go at ATROPOS_REF
+        working-directory: ${{ github.workspace }}
+        run: |
+          git init -q atropos-go
+          git -C atropos-go fetch -q --depth 1 https://github.com/microfaults/atropos-go.git "$ATROPOS_REF"
+          git -C atropos-go checkout -q FETCH_HEAD
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: manteion-go/go.mod
@@ -99,12 +103,14 @@ jobs:
         with:
           path: manteion-go
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: microfaults/atropos-go
-          ref: ${{ env.ATROPOS_REF }}
-          path: atropos-go
-          persist-credentials: false
+      # Plain git, not actions/checkout: the pinned atropos commit carries a
+      # submodule link with no .gitmodules entry, which actions/checkout rejects.
+      - name: Check out atropos-go at ATROPOS_REF
+        working-directory: ${{ github.workspace }}
+        run: |
+          git init -q atropos-go
+          git -C atropos-go fetch -q --depth 1 https://github.com/microfaults/atropos-go.git "$ATROPOS_REF"
+          git -C atropos-go checkout -q FETCH_HEAD
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: manteion-go/go.mod
@@ -122,12 +128,14 @@ jobs:
         with:
           path: manteion-go
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: microfaults/atropos-go
-          ref: ${{ env.ATROPOS_REF }}
-          path: atropos-go
-          persist-credentials: false
+      # Plain git, not actions/checkout: the pinned atropos commit carries a
+      # submodule link with no .gitmodules entry, which actions/checkout rejects.
+      - name: Check out atropos-go at ATROPOS_REF
+        working-directory: ${{ github.workspace }}
+        run: |
+          git init -q atropos-go
+          git -C atropos-go fetch -q --depth 1 https://github.com/microfaults/atropos-go.git "$ATROPOS_REF"
+          git -C atropos-go checkout -q FETCH_HEAD
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: manteion-go/go.mod
@@ -154,12 +162,14 @@ jobs:
         with:
           path: manteion-go
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: microfaults/atropos-go
-          ref: ${{ env.ATROPOS_REF }}
-          path: atropos-go
-          persist-credentials: false
+      # Plain git, not actions/checkout: the pinned atropos commit carries a
+      # submodule link with no .gitmodules entry, which actions/checkout rejects.
+      - name: Check out atropos-go at ATROPOS_REF
+        working-directory: ${{ github.workspace }}
+        run: |
+          git init -q atropos-go
+          git -C atropos-go fetch -q --depth 1 https://github.com/microfaults/atropos-go.git "$ATROPOS_REF"
+          git -C atropos-go checkout -q FETCH_HEAD
       - uses: useblacksmith/setup-docker-builder@9657a6e02ca6445e6d6ce5ffaf370f4828dea50d # v2.4.0
         with:
           cache-key: manteion-go/Dockerfile
