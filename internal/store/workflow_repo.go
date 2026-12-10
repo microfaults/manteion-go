@@ -171,8 +171,10 @@ func isUniqueViolation(err error) bool {
 	return errors.As(err, &pgErr) && pgErr.Code == "23505"
 }
 
-// isFKViolation reports whether err is a Postgres foreign_key_violation (23503).
+// isFKViolation reports whether err is a Postgres foreign_key_violation
+// (23503) or restrict_violation (23001). A delete blocked by an ON DELETE
+// RESTRICT key raises 23503 up to PostgreSQL 17 and 23001 from 18 on.
 func isFKViolation(err error) bool {
 	var pgErr *pgconn.PgError
-	return errors.As(err, &pgErr) && pgErr.Code == "23503"
+	return errors.As(err, &pgErr) && (pgErr.Code == "23503" || pgErr.Code == "23001")
 }
