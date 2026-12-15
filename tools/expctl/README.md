@@ -15,9 +15,9 @@ Python 3.9+, PyYAML (`pip install pyyaml`). Nothing else.
 Reach manteion (ClusterIP) via the port-forward convention:
 
 ```bash
-# on vm1 (or leave one running):
+# on the lab host (or leave one running):
 (nohup kubectl port-forward svc/manteion 9090:8080 > /tmp/pf-manteion.log 2>&1 &)
-# from the Mac, through an ssh tunnel to vm1's :9090, expctl's default
+# from your machine, through an ssh tunnel to the host's :9090, expctl's default
 # base URL (http://localhost:9090) works unchanged.
 ```
 

@@ -11,11 +11,11 @@
 workflows:
   - name: browse-nodeport
     file: zeus-go/k6/flows/online-boutique/browse.json
-    base_url: http://2262-cse115b-01.be.ucsc.edu:31785
+    base_url: http://<frontend-host>:31785
     think_scale: 0.25
   - name: buyer-nodeport
     file: zeus-go/k6/flows/online-boutique/checkout-buyer.json
-    base_url: http://2262-cse115b-01.be.ucsc.edu:31785
+    base_url: http://<frontend-host>:31785
     think_scale: 0.25
 
 experiment:

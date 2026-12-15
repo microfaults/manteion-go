@@ -209,3 +209,38 @@ func TestRuleRepo_EnableIfAttached(t *testing.T) {
 		}
 	})
 }
+
+func TestRuleRepo_Touch(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("bumps and leaves the rule's columns alone", func(t *testing.T) {
+		f := newSwitchFixture(t, true, true)
+		before := f.gen()
+		if err := f.repo.Touch(ctx, f.rule.ID); err != nil {
+			t.Fatalf("Touch: %v", err)
+		}
+		if !f.enabled() || !f.served() {
+			t.Errorf("after Touch: enabled %v, served %v; want both unchanged", f.enabled(), f.served())
+		}
+		if after := f.gen(); after <= before {
+			t.Errorf("generation %d -> %d; want a bump", before, after)
+		}
+	})
+
+	t.Run("keeps a rule disabled", func(t *testing.T) {
+		f := newSwitchFixture(t, false, true)
+		if err := f.repo.Touch(ctx, f.rule.ID); err != nil {
+			t.Fatalf("Touch: %v", err)
+		}
+		if f.enabled() {
+			t.Errorf("Touch enabled a disabled rule")
+		}
+	})
+
+	t.Run("unknown rule", func(t *testing.T) {
+		f := newSwitchFixture(t, true, true)
+		if err := f.repo.Touch(ctx, "rule-missing"); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("Touch on an unknown rule = %v, want ErrNotFound", err)
+		}
+	})
+}

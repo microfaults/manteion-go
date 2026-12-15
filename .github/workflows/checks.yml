@@ -1,0 +1,110 @@
+# The checks themselves, called by ci.yml (arm64), ci-x64.yml (x64, opt-in)
+# and release.yml. Runs on Blacksmith runners; actions are pinned by commit.
+name: Checks
+
+on:
+  workflow_call:
+    inputs:
+      arch:
+        description: arm64 or x64
+        type: string
+        default: arm64
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ${{ inputs.arch == 'x64' && 'blacksmith-4vcpu-ubuntu-2404' || 'blacksmith-4vcpu-ubuntu-2404-arm' }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      # go build, gofmt -l, go vet, go test
+      - run: make verify
+      - run: bash scripts/test-next-version.sh
+
+  race:
+    runs-on: ${{ inputs.arch == 'x64' && 'blacksmith-4vcpu-ubuntu-2404' || 'blacksmith-4vcpu-ubuntu-2404-arm' }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - run: go test -race -count=1 ./...
+
+  # The database-backed suites, which plain go test skips.
+  integration:
+    runs-on: ${{ inputs.arch == 'x64' && 'blacksmith-4vcpu-ubuntu-2404' || 'blacksmith-4vcpu-ubuntu-2404-arm' }}
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_USER: manteion
+          POSTGRES_PASSWORD: manteion
+          POSTGRES_DB: manteion
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U manteion -d manteion"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      MANTEION_DATABASE_URL: postgres://manteion:manteion@localhost:5432/manteion?sslmode=disable
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      # MANTEION_INTEGRATION=1 MANTEION_TEST_DB=1 go test -count=1 -timeout 300s -p 1 ./...
+      - run: make integration
+
+  openapi:
+    runs-on: ${{ inputs.arch == 'x64' && 'blacksmith-2vcpu-ubuntu-2404' || 'blacksmith-2vcpu-ubuntu-2404-arm' }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Install swag and PyYAML
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq python3-yaml
+          go install github.com/swaggo/swag/v2/cmd/swag@v2.0.0-rc6
+      - run: make openapi-check
+
+  # Builds the manteion image for the runner's own platform without pushing
+  # it. Layers persist on a Blacksmith sticky disk. Skipped for pull requests
+  # from forks, which should not write to that cache.
+  image:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ${{ inputs.arch == 'x64' && 'blacksmith-4vcpu-ubuntu-2404' || 'blacksmith-4vcpu-ubuntu-2404-arm' }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: useblacksmith/setup-docker-builder@9657a6e02ca6445e6d6ce5ffaf370f4828dea50d # v2.4.0
+        with:
+          cache-key: Dockerfile-${{ inputs.arch }}
+      - uses: useblacksmith/build-push-action@9b0579bbec7a6cad2f171596c57e7ac1e7658850 # v2.3.0
+        with:
+          context: .
+          file: Dockerfile
+          platforms: ${{ inputs.arch == 'x64' && 'linux/amd64' || 'linux/arm64' }}
+          push: false
+          tags: manteion:ci

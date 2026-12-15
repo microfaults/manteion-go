@@ -5,3 +5,6 @@
 # The docker build uses parent context + replace directive and doesn't need it.
 go.work
 go.work.sum
+
+# Python bytecode from tools/expctl
+__pycache__/

@@ -542,15 +542,33 @@ func (o *Orchestrator) advanceExperiment(ctx context.Context, experimentID strin
 		if p.Status != "pending" {
 			continue
 		}
-		if err := o.StartPhase(ctx, p.ID); err != nil {
+		err := o.StartPhase(ctx, p.ID)
+		// errAgreementUnchecked is a read that failed before the phase was
+		// claimed, so nothing has happened yet and asking again is safe. Ask
+		// again here, a few times: nothing else re-walks a running experiment
+		// whose next phase is still pending, so giving up at the first blip
+		// would leave it waiting until an operator acts or manteion restarts.
+		for attempt := 0; errors.Is(err, errAgreementUnchecked) && attempt < len(endWriteBackoff); attempt++ {
+			o.logger.Warn("orchestrator: advance: cache-box rule agreement could not be checked; retrying",
+				"experiment_id", experimentID, "phase_id", p.ID, "attempt", attempt+1, "error", err)
+			select {
+			case <-ctx.Done():
+			case <-time.After(endWriteBackoff[attempt]):
+			}
+			if ctx.Err() != nil {
+				break
+			}
+			err = o.StartPhase(ctx, p.ID)
+		}
+		if err != nil {
 			// StartPhase finalizes the phase as failed on enter-sequence
 			// errors; the resulting finishPhase re-advances asynchronously
 			// and the cascade above collapses the rest.
 			if errors.Is(err, errAgreementUnchecked) {
-				// A transient read failure before the claim decides nothing:
-				// the phase stays pending, and the next advance or a recovery
-				// checks again. Not a failure of the phase.
-				o.logger.Warn("orchestrator: advance: cache-box rule agreement could not be checked; phase left pending",
+				// Still failing after the retries above. It decides nothing:
+				// the phase stays pending until the next advance or a
+				// recovery checks again. Not a failure of the phase.
+				o.logger.Warn("orchestrator: advance: cache-box rule agreement could not be checked after retries; phase left pending until the experiment is resumed or manteion restarts",
 					"experiment_id", experimentID, "phase_id", p.ID, "error", err)
 				return
 			}

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -15,6 +16,8 @@ import (
 type fakeRules struct {
 	rules                     []*model.Rule
 	creates, updates, deletes int
+	fullUpdates               int    // Update calls, which rewrite every column
+	onList                    func() // called by List after it has read
 	lists                     int
 	listErrAfter              int   // List fails once it has answered this many times (0: never)
 	createErr                 error // the next Create fails with it, once
@@ -29,6 +32,9 @@ func (f *fakeRules) List(_ context.Context) ([]*model.Rule, error) {
 	for _, r := range f.rules {
 		cp := *r
 		out = append(out, &cp)
+	}
+	if f.onList != nil {
+		f.onList()
 	}
 	return out, nil
 }
@@ -55,6 +61,29 @@ func (f *fakeRules) Update(_ context.Context, r *model.Rule) error {
 		if existing.ID == r.ID {
 			cp := *r
 			f.rules[i] = &cp
+			f.updates++
+			f.fullUpdates++
+			return nil
+		}
+	}
+	return store.ErrNotFound
+}
+
+// SetEnabled and Touch mirror the store: one column each, nothing else.
+func (f *fakeRules) SetEnabled(_ context.Context, id string, enabled bool) error {
+	for _, existing := range f.rules {
+		if existing.ID == id {
+			existing.Enabled = enabled
+			f.updates++
+			return nil
+		}
+	}
+	return store.ErrNotFound
+}
+
+func (f *fakeRules) Touch(_ context.Context, id string) error {
+	for _, existing := range f.rules {
+		if existing.ID == id {
 			f.updates++
 			return nil
 		}
@@ -387,5 +416,95 @@ func TestRuleMutator_StoreWriteErrorFailsAndContinues(t *testing.T) {
 	}
 	if res[3].Outcome != OutcomeDeleted || rules.deletes != 1 || rules.get("checkout", "second") != nil {
 		t.Errorf("results[3] = %+v, want the delete after the failure applied", res[3])
+	}
+}
+
+// A policy's set_enabled and set_params write one column each. A whole-rule
+// write from the copy read at List would undo an operator's edit made since.
+func TestRuleMutator_PartialMutationsNeverRewriteTheRule(t *testing.T) {
+	existing := desiredRule()
+	existing.ID = "rule-1"
+	rules := &fakeRules{rules: []*model.Rule{existing}}
+	specs := &fakeSpecs{specs: map[string]*model.FaultSpec{"spec-lat": latencySpec("spec-lat")}}
+	m := newTestMutator(rules, specs)
+
+	// Between the mutator's read and its write, an operator edits the rule.
+	edit := func(f func(*model.Rule)) {
+		rules.onList = func() {
+			rules.onList = nil
+			f(rules.get("checkout", existing.Name))
+		}
+	}
+
+	off := false
+	edit(func(r *model.Rule) { r.Priority = 900 })
+	res := apply(t, m, Mutation{Op: OpSetEnabled, Service: "checkout", Name: existing.Name, Enabled: &off})
+	if stored := rules.get("checkout", existing.Name); res[0].Outcome != OutcomeUpdated || stored.Enabled || stored.Priority != 900 {
+		t.Fatalf("set_enabled = %+v, stored enabled=%v priority=%d; want disabled with the operator's priority 900 kept",
+			res[0], stored.Enabled, stored.Priority)
+	}
+
+	rules.get("checkout", existing.Name).Enabled = true
+	edit(func(r *model.Rule) { r.Enabled = false })
+	res = apply(t, m, Mutation{Op: OpSetParams, Service: "checkout", Name: existing.Name, Params: json.RawMessage(`{"delay":"700ms"}`)})
+	if stored := rules.get("checkout", existing.Name); res[0].Outcome != OutcomeUpdated || stored.Enabled {
+		t.Fatalf("set_params = %+v, stored enabled=%v; want the operator's disable kept", res[0], stored.Enabled)
+	}
+	if rules.fullUpdates != 0 {
+		t.Fatalf("whole-rule updates = %d, want 0", rules.fullUpdates)
+	}
+}
+
+// Postgres JSONB returns a spec's params with its own key order; the same
+// values in another order are not a change.
+func TestRuleMutator_SetParamsIgnoresKeyOrder(t *testing.T) {
+	existing := desiredRule()
+	existing.ID = "rule-1"
+	spec := latencySpec("spec-lat")
+	spec.Params = json.RawMessage(`{"jitter":"10ms","delay":"200ms"}`)
+	rules := &fakeRules{rules: []*model.Rule{existing}}
+	specs := &fakeSpecs{specs: map[string]*model.FaultSpec{"spec-lat": spec}}
+	m := newTestMutator(rules, specs)
+
+	res := apply(t, m, Mutation{Op: OpSetParams, Service: "checkout", Name: existing.Name,
+		Params: json.RawMessage(`{"delay": "200ms", "jitter": "10ms"}`)})
+	if res[0].Outcome != OutcomeUnchanged || specs.updates != 0 || rules.updates != 0 {
+		t.Fatalf("reordered params = %+v (spec updates %d, rule updates %d), want unchanged and no writes", res[0], specs.updates, rules.updates)
+	}
+	for _, c := range []struct {
+		a, b string
+		want bool
+	}{
+		{`{"a":1,"b":[1,2]}`, `{"b":[1,2],"a":1}`, true},
+		{`{"a":[1,2]}`, `{"a":[2,1]}`, false},
+		{`{"a":1}`, `{"a":2}`, false},
+		{`{"a":1}`, `{"a":1} x`, false},
+		{`not json`, `not json`, false},
+	} {
+		if got := jsonEqual(json.RawMessage(c.a), json.RawMessage(c.b)); got != c.want {
+			t.Errorf("jsonEqual(%s, %s) = %v, want %v", c.a, c.b, got, c.want)
+		}
+	}
+}
+
+// Two evaluations upserting the same (service, name) at once create one rule.
+func TestRuleMutator_OverlappingApplyCreatesOneRule(t *testing.T) {
+	rules := &fakeRules{}
+	// Hold each List long enough for the other Apply to read the same empty
+	// list, were Apply not serialized.
+	rules.onList = func() { time.Sleep(20 * time.Millisecond) }
+	m := NewRuleMutator(rules, &fakeSpecs{})
+
+	var wg sync.WaitGroup
+	for range 2 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _ = m.Apply(context.Background(), "opa-1", []Mutation{{Op: OpUpsertRule, Rule: desiredRule()}})
+		}()
+	}
+	wg.Wait()
+	if rules.creates != 1 || len(rules.rules) != 1 {
+		t.Fatalf("creates = %d, rules = %d; want one rule created and the other Apply unchanged", rules.creates, len(rules.rules))
 	}
 }
