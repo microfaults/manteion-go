@@ -7,7 +7,7 @@ import (
 	"encoding/hex"
 	"sort"
 
-	atroposdk "git.ucsc.edu/microfaults/atropos-go"
+	atroposdk "github.com/microfaults/atropos-go"
 )
 
 // entryDigest computes the wire spec §W5 per-entry digest:

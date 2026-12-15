@@ -4,7 +4,7 @@ import (
 	"context"
 	"sync"
 
-	atroposdk "git.ucsc.edu/microfaults/atropos-go"
+	atroposdk "github.com/microfaults/atropos-go"
 )
 
 type ServiceStatus struct {

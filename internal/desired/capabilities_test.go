@@ -3,7 +3,7 @@ package desired
 import (
 	"testing"
 
-	atroposdk "git.ucsc.edu/microfaults/atropos-go"
+	atroposdk "github.com/microfaults/atropos-go"
 
 	"manteion-go/internal/model"
 )

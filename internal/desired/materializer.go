@@ -7,7 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 
-	atroposdk "git.ucsc.edu/microfaults/atropos-go"
+	atroposdk "github.com/microfaults/atropos-go"
 
 	"manteion-go/internal/model"
 	"manteion-go/internal/ruleconv"

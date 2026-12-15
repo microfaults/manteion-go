@@ -36,21 +36,19 @@ go run ./cmd/manteion
 
 - Plain `go test ./...` passes while skipping every database-backed test. Store and orchestrator suites need `MANTEION_INTEGRATION=1`; many api and orchestrator tests also need `MANTEION_TEST_DB=1`. `make integration` sets both. CI's `integration` job runs `make integration` against a `postgres:18-alpine` service container.
 - The DB tests need Postgres: `colima start`, then `docker compose up -d postgres` (postgres:18-alpine on 5432). The default DSN is `postgres://manteion:manteion@localhost:5432/manteion?sslmode=disable`; set `MANTEION_DATABASE_URL` to use another. If another worktree's compose holds 5432, run a separate `postgres:18-alpine` on `127.0.0.1:55432` and point `MANTEION_DATABASE_URL` at it. Keep `-p 1`: the suites share one database and truncate every table between tests. Remove the container and volume afterwards.
-- OpenAPI: `make openapi` regenerates the spec and `make openapi-check` then runs `git diff --exit-code -- docs/swagger.yaml docs/swagger.json`, which is what CI's `openapi` job runs. Needs `swag` v2.0.0-rc6 built with Go 1.27.3 or newer (swag parses the standard library of the Go it was built with, and go.mod says `go 1.27.3`) and python3 with PyYAML (install notes in the Makefile header). The spec is generated through the same module resolution as the build, so the local `go.work` must declare a `go` line of at least 1.27.3 (`go work edit -go=1.27.3`), as `go build` requires too.
-- CI is GitHub Actions on Blacksmith runners (`.github/workflows/ci.yml`), on pull requests and on pushes to `main` and `develop`; `.gitlab-ci.yml` is the legacy pipeline of the old `origin` remote. Its jobs are `verify` (`make verify`), `race`, `integration`, `openapi` and `image` (a build of the `Dockerfile` that pushes nothing, skipped for pull requests from forks). Every job checks this repository out as `manteion-go/` beside `atropos-go/`.
-- Go: go.mod says `go 1.27.3` with no toolchain line; CI installs that version and the Dockerfile uses `golang:1.27-alpine`. The pinned atropos trees (`atropos-pin`, `atropos-beds-pin`) say `go 1.25.5` and require older OpenTelemetry, gRPC and Prometheus versions than this module; minimal version selection builds them with this module's newer ones, which both resolutions compile.
+- OpenAPI: `make openapi` regenerates the spec and `make openapi-check` then runs `git diff --exit-code -- docs/swagger.yaml docs/swagger.json`, which is what CI's `openapi` job runs. Needs `swag` v2.0.0-rc6 built with Go 1.27.3 or newer (swag parses the standard library of the Go it was built with, and go.mod says `go 1.27.3`) and python3 with PyYAML (install notes in the Makefile header). The spec is generated through the same module resolution as the build, so a local `go.work`, if you use one, must declare a `go` line of at least 1.27.3.
+- CI is GitHub Actions on Blacksmith runners (`.github/workflows/ci.yml`), on pull requests and on pushes to `main` and `develop`; `.gitlab-ci.yml` is the legacy pipeline of the old `origin` remote. Its jobs are `verify` (`make verify`), `race`, `integration`, `openapi` and `image` (a build of the `Dockerfile` that pushes nothing, skipped for pull requests from forks).
+- Go: go.mod says `go 1.27.3` with no toolchain line; CI installs that version and the Dockerfile uses `golang:1.27-alpine`.
 - The experiment and phase handlers carry no swag annotations, so the spec does not cover them; the code is the reference.
 - `go run ./cmd/manteion` listens on `:9090` (`MANTEION_ADDR`). The Kubernetes manifest sets `:8080`, which is why other repos say `manteion:8080`. With `MANTEION_DEMO=true` it also listens on `:8090` (`MANTEION_DEMO_ADDR`, see "Demo mode"); the manifest turns demo mode on.
 
 ## How this tree resolves atropos
 
-manteion compiles against a different atropos-go depending on how it is built. Check which one before trusting a fault-catalog or wire behaviour.
-
-- Local `go build` / `go test`: the untracked, gitignored `go.work` replaces atropos with `faults-lab/worktrees/atropos-pin`.
-- Docker and skaffold: `go.mod`'s `replace => ../atropos-go`, which from this tree is `worktrees/atropos-go`, a symlink to `worktrees/atropos-beds-pin`. The Dockerfile and `skaffold.yaml` also assume the repo directory is named `manteion-go` beside `atropos-go` (`COPY manteion-go/`, `dockerfile: manteion-go/Dockerfile`), which is not true for this worktree. The lab image is therefore built from a staging directory made by `service-beds/scripts/lab-up.sh`: `git archive` copies of manteion-go and atropos-go as `manteion-go/` and `atropos-go/`, with modules vendored from a local file GOPROXY, cross-built for linux/amd64.
-- CI checks out the atropos-go commit named by `ATROPOS_REF` in `.github/workflows/ci.yml`: `df0886e`, the commit `atropos-pin` is on, so CI and a local `go.work` build agree. `TestEntriesCoverFaultparams` fails against the beds pin (`7650eb6`) because `fieldSpecs` has no entry for `network/packet_loss`; move `ATROPOS_REF` in the change that adds it.
-- The fault catalog validates through atropos `faultparams`, so `network/packet_loss` and `mechanism: netem` are accepted by a beds-pin build and rejected (422) by a `go.work` build.
-- The README's "SDK dependency" section (atropos required by tag, no replace, `GOPRIVATE`) is wrong; `go.mod` has the replace.
+- `go.mod` requires `github.com/microfaults/atropos-go` at a version, with no `replace`. Local builds, the Dockerfile and CI all compile that version, fetched as a module. Until atropos-go's first release under that path (`v0.2.0`) the version is a pseudo-version of an atropos `develop` commit; move it to the tag once it exists.
+- A git-ignored `go.work` still overrides it locally. If a result looks wrong, check for one before trusting a fault-catalog or wire behaviour.
+- The fault catalog validates through atropos `faultparams`. `TestEntriesCoverFaultparams` fails when atropos has a fault type with no `fieldSpecs` entry, so extend the catalog in the change that moves the atropos version.
+- The `Dockerfile` builds from the repository root and uses a `vendor/` directory when the context has one. service-beds' `scripts/lab-up.sh` still stages `manteion-go/` and `atropos-go/` side by side and builds with the parent as context; it does not work with this Dockerfile until that script is changed to build from the manteion tree alone.
+- atropos-go's own CI compiles this repository against its head (its `downstream` job), so a breaking wire change shows up there first.
 
 ## Where the code misleads
 
@@ -109,6 +107,6 @@ manteion compiles against a different atropos-go depending on how it is built. C
 
 ## Read these
 
-- `README.md`: packages, wire contracts, environment table (mostly current; its SDK-dependency notes are not). Deploy only through service-beds' `scripts/lab-up.sh`; skaffold and VM1 are history.
+- `README.md`: packages, wire contracts, environment table (mostly current). Deploy only through service-beds' `scripts/lab-up.sh`; skaffold and VM1 are history.
 - `docs/long-running-faults.md` and `docs/decisions/` (policy-engine freeze, OPA harness, no multitenancy).
 - The SDK contract: `atropos-go` worktree `docs/plans/2026-10-30-desired-state-protocol.md`.

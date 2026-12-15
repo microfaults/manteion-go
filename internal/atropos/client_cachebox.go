@@ -7,7 +7,7 @@ import (
 	"net/http"
 	"net/url"
 
-	atroposdk "git.ucsc.edu/microfaults/atropos-go"
+	atroposdk "github.com/microfaults/atropos-go"
 )
 
 // GetCacheBoxStats reads an SDK instance's cache-box counters (GET /admin/cachebox).

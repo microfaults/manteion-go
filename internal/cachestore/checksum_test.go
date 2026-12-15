@@ -3,7 +3,7 @@ package cachestore
 import (
 	"testing"
 
-	atroposdk "git.ucsc.edu/microfaults/atropos-go"
+	atroposdk "github.com/microfaults/atropos-go"
 )
 
 // TestSetChecksum_GoldenFixture pins the wire spec §W5 byte layout against the

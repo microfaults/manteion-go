@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	atroposdk "git.ucsc.edu/microfaults/atropos-go"
+	atroposdk "github.com/microfaults/atropos-go"
 )
 
 func TestBuildArtifact_ContentAddressedAndIdempotent(t *testing.T) {

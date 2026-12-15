@@ -5,7 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	atroposdk "git.ucsc.edu/microfaults/atropos-go"
+	atroposdk "github.com/microfaults/atropos-go"
 )
 
 // TestCacheStore_PathLayout pins the (exp, phase) NDJSON layout introduced by

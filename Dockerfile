@@ -1,22 +1,16 @@
-# Build stage
-# Define a default value so it's not empty if the builder fails to provide it
-ARG BUILDPLATFORM=linux/amd64
-
+# manteion image. Build from the repository root:
+#   docker build -t manteion:dev .
+# The build stage runs on the build host's platform and cross-compiles for
+# the target. atropos-go and the other modules come from go.mod; a vendor/
+# directory in the context is used instead when present.
 FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS builder
 ARG TARGETOS=linux
 ARG TARGETARCH=amd64
 
-WORKDIR /workspace
-
-# The docker build context is the PARENT directory (set via skaffold.yaml
-# `context: ..`), so we copy both sibling repos in. This matches the
-# `replace git.ucsc.edu/microfaults/atropos-go => ../atropos-go` in go.mod
-# and avoids the need for SSH/GOPRIVATE inside the container.
-COPY atropos-go/ ./atropos-go/
-COPY manteion-go/ ./manteion-go/
-
-WORKDIR /workspace/manteion-go
-RUN GOOS=${TARGETOS} GOARCH=${TARGETARCH} CGO_ENABLED=0 \
+WORKDIR /src
+COPY . .
+RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
+    GOOS=${TARGETOS} GOARCH=${TARGETARCH} CGO_ENABLED=0 \
     go build -ldflags="-s -w" -o /manteion ./cmd/manteion
 
 # Runtime stage
