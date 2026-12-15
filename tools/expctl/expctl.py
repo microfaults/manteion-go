@@ -20,7 +20,7 @@ Usage:
   expctl.py dataset-upload DATASET_ID FILE.ndjson
 
 Base URL: --base-url, else $EXPCTL_BASE_URL, else http://localhost:9090
-(the kubectl port-forward convention on vm1, also correct through an ssh tunnel).
+(the kubectl port-forward convention on the lab host, also correct through an ssh tunnel).
 """
 
 import argparse

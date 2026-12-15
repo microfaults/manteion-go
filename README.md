@@ -1,5 +1,9 @@
 # manteion-go
 
+<p align="center">
+  <img src="docs/assets/manteion.png" alt="The Manteion oracle mascot" width="220">
+</p>
+
 manteion is the control plane of faults-lab, written in Go on Postgres. It stores rules, fault
 specs and experiments, serves every atropos instance the desired-state document that instance
 long-polls, runs experiment phases (freeze services, serve recordings back as replay sets, drive
@@ -78,16 +82,36 @@ annotations, and `make openapi-check` fails if the committed spec differs from t
 one. Both need `swag` v2.0.0-rc6, built with the Go version in `go.mod` or newer, and python3 with
 PyYAML; the Makefile header has the install notes.
 
-## Continuous integration
+## Continuous integration and releases
 
-`.github/workflows/ci.yml` runs on [Blacksmith](https://www.blacksmith.sh) runners for every pull
-request and every push to `main` or `develop`.
+The workflows run on [Blacksmith](https://www.blacksmith.sh) runners.
 
-The jobs are `verify` (`make verify`), `race` (`go test -race`), `integration` (`make integration`
-against a `postgres:18-alpine` service container), `openapi` (`make openapi-check`) and `image`,
-which builds the `Dockerfile` and pushes nothing. `image` is skipped for pull requests from forks
-because it writes to a shared layer cache. Actions are pinned by commit and Dependabot proposes
-the updates.
+| Workflow | Runs on | What it does |
+|---|---|---|
+| `ci.yml` | every pull request, every push to `develop` | the checks, on arm64 |
+| `ci-x64.yml` | a pull request labelled `ci:x64`, or started by hand | the same checks, on x64 |
+| `release.yml` | every push to `main` | the checks, an image, a tag and a GitHub release |
+
+The checks live in `checks.yml`: `verify` (`make verify` and the version script's tests), `race`
+(`go test -race`), `integration` (`make integration` against a `postgres:18-alpine` service
+container), `openapi` (`make openapi-check`) and `image`, which builds the `Dockerfile` and pushes
+nothing. `image` is skipped for pull requests from forks because it writes to a shared layer
+cache. Actions are pinned by commit, and Dependabot proposes updates for them, for Go modules and
+for the Dockerfile's base images.
+
+A merge into `main` releases a version. The label on the merged pull request picks it:
+
+| Label | Bump | Example |
+|---|---|---|
+| none | minor | `v0.3.1` to `v0.4.0` |
+| `release:major` | major | `v0.3.1` to `v1.0.0` |
+| `release:patch` | patch | `v0.3.1` to `v0.3.2` |
+| `release:skip` | nothing is released | |
+
+A release pushes `ghcr.io/microfaults/manteion-go` for linux/amd64, tagged with the version and
+`latest` and labelled with the atropos-go version it was built with, then creates the git tag and
+a GitHub release with generated notes. Use `release:major` when a change needs the database
+dropped: `Migrate` refuses a history it does not recognize.
 
 ## Configuration
 
@@ -291,4 +315,4 @@ manteion is the control plane described in Part II of the UCSC master's project 
 Evolution and Interventional Fault Attribution in Microservice Meshes* (2026). The expctl configs
 of the report's experiments are in `tools/expctl/examples/` (`exp12-dose`, `exp13-blackhole`).
 
-`LICENSE` contains the Apache License 2.0.
+Licensed under the [Apache License 2.0](LICENSE); see also `NOTICE`.

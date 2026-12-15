@@ -55,11 +55,11 @@ rules:  # created DISABLED by expctl; enabled only after experiment attachment (
 workflows:
   - name: browse-nodeport
     file: zeus-go/k6/flows/online-boutique/browse.json
-    base_url: http://2262-cse115b-01.be.ucsc.edu:31785   # k6 fires FROM vm2; in-cluster names do not resolve there
+    base_url: http://<frontend-host>:31785   # k6 fires from the zeus host; use an address reachable from it
     think_scale: 0.25
   - name: checkout-nodeport
     file: zeus-go/k6/flows/online-boutique/checkout.json
-    base_url: http://2262-cse115b-01.be.ucsc.edu:31785
+    base_url: http://<frontend-host>:31785
     think_scale: 0.25
 
 experiment:

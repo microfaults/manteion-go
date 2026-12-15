@@ -1,0 +1,26 @@
+# The same checks on x64 runners, only when asked for: add the `ci:x64` label
+# to a pull request (they then rerun on each push to it), or start this
+# workflow by hand from the Actions tab on any branch.
+name: CI (x64)
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, labeled]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-x64-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  x64:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (contains(github.event.pull_request.labels.*.name, 'ci:x64') &&
+       (github.event.action != 'labeled' || github.event.label.name == 'ci:x64'))
+    uses: ./.github/workflows/checks.yml
+    with:
+      arch: x64

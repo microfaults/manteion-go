@@ -1,11 +1,41 @@
+# Dependabot reads this file from the default branch (main) and opens its
+# pull requests against develop, where work lands first.
 version: 2
 updates:
-  # Keeps the commit-pinned actions in .github/workflows current.
+  # The commit-pinned actions in .github/workflows.
   - package-ecosystem: github-actions
     directory: /
+    target-branch: develop
     schedule:
       interval: weekly
+    commit-message:
+      prefix: ci
     groups:
       actions:
         patterns:
           - "*"
+
+  # Go modules. Minor and patch updates arrive as one pull request; each
+  # major update gets its own. Security updates are not held to the schedule.
+  - package-ecosystem: gomod
+    directory: /
+    target-branch: develop
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: chore
+      include: scope
+    groups:
+      go-minor-and-patch:
+        update-types:
+          - minor
+          - patch
+
+  # The Dockerfile's base images (golang, alpine).
+  - package-ecosystem: docker
+    directory: /
+    target-branch: develop
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: build
