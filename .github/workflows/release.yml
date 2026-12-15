@@ -45,6 +45,7 @@ jobs:
       pull-requests: read
     outputs:
       version: ${{ steps.next.outputs.version }}
+      released: ${{ steps.next.outputs.released }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -57,6 +58,12 @@ jobs:
         run: |
           # A rerun of an already released commit keeps its version.
           version=$(git tag --points-at HEAD --list 'v[0-9]*.[0-9]*.[0-9]*' | head -n 1)
+          if [ -n "$version" ] && gh release view "$version" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            # This commit's release is complete. Publishing again would move
+            # `latest` back to it when newer releases exist.
+            echo "$version is already released; nothing to publish."
+            echo "released=true" >> "$GITHUB_OUTPUT"
+          fi
           if [ -z "$version" ]; then
             if [ -n "$BUMP_INPUT" ]; then
               bump=$BUMP_INPUT
@@ -79,7 +86,7 @@ jobs:
   # is recorded as a label, since a manteion version alone does not name it.
   image:
     needs: [checks, version]
-    if: needs.version.outputs.version != ''
+    if: needs.version.outputs.version != '' && needs.version.outputs.released != 'true'
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 15
     permissions:

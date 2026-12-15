@@ -234,6 +234,18 @@ func (r *RuleRepo) SetEnabled(ctx context.Context, id string, enabled bool) erro
 		RETURNING service`, enabled)
 }
 
+// Touch stamps the rule's updated_at and bumps the rule version and the
+// rule's service generation, like SetEnabled, without writing any other
+// column. It is for a change the rule's instances must pick up that lives
+// outside the rule's row (its fault spec's params). ErrNotFound when no rule
+// has the id.
+func (r *RuleRepo) Touch(ctx context.Context, id string) error {
+	return r.switchEnabled(ctx, id, `
+		UPDATE rules SET updated_at = now()
+		WHERE id = $1
+		RETURNING service`)
+}
+
 // EnableIfAttached enables the rule only if at least one phase links it, in
 // one statement; the rule version and its service's generation are bumped as
 // by SetEnabled. ErrNotFound when no rule has the id, ErrRuleUnattached when

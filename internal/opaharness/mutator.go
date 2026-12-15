@@ -5,8 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"maps"
+	"reflect"
 	"slices"
+	"sync"
 	"time"
 
 	"manteion-go/internal/id"
@@ -22,6 +25,12 @@ type RuleStore interface {
 	List(ctx context.Context) ([]*model.Rule, error)
 	Create(ctx context.Context, rule *model.Rule) error
 	Update(ctx context.Context, rule *model.Rule) error
+	// SetEnabled and Touch write one column each and bump the rule's service
+	// generation. set_enabled and set_params use them instead of Update, which
+	// rewrites every column from the caller's copy and would undo an edit made
+	// since that copy was read.
+	SetEnabled(ctx context.Context, id string, enabled bool) error
+	Touch(ctx context.Context, id string) error
 	Delete(ctx context.Context, id string) error
 }
 
@@ -61,6 +70,12 @@ type RuleMutator struct {
 	specs SpecStore
 	newID func(prefix string) string
 	now   func() time.Time
+
+	// mu serializes Apply. The harness's loop and its API evaluation can run
+	// at once; without it both could read a (service, name) as absent and
+	// each create the rule, and the second copy would go on serving after the
+	// first is disabled or deleted.
+	mu sync.Mutex
 }
 
 var _ Mutator = (*RuleMutator)(nil)
@@ -70,12 +85,14 @@ func NewRuleMutator(rules RuleStore, specs SpecStore) *RuleMutator {
 	return &RuleMutator{rules: rules, specs: specs, newID: id.New, now: time.Now}
 }
 
-// Apply applies ms in order. The rule list is reloaded before each mutation,
-// so a mutation sees the effect of the ones before it. Rules are found by
+// Apply applies ms in order, one Apply at a time. The rule list is reloaded
+// before each mutation, so a mutation sees the effect of the ones before it. Rules are found by
 // (service, name) from Mutation.Key. policyID names the policy the
 // mutations come from; it is not written to the rules.
 func (m *RuleMutator) Apply(ctx context.Context, policyID string, ms []Mutation) ([]MutationResult, error) {
 	_ = policyID
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	results := make([]MutationResult, 0, len(ms))
 	for _, mut := range ms {
 		all, err := m.rules.List(ctx)
@@ -145,8 +162,9 @@ func (m *RuleMutator) upsert(ctx context.Context, res *MutationResult, mut Mutat
 	res.Outcome = OutcomeUpdated
 }
 
-// setEnabled flips the rule's Enabled flag; an absent rule is OutcomeFailed,
-// a rule already in the wanted state is OutcomeUnchanged.
+// setEnabled flips the rule's Enabled flag with a write of that column alone;
+// an absent rule is OutcomeFailed, a rule already in the wanted state is
+// OutcomeUnchanged.
 func (m *RuleMutator) setEnabled(ctx context.Context, res *MutationResult, mut Mutation, existing *model.Rule) {
 	if existing == nil {
 		fail(res, fmt.Errorf("rule %s/%s not found", res.Service, res.Name))
@@ -161,10 +179,7 @@ func (m *RuleMutator) setEnabled(ctx context.Context, res *MutationResult, mut M
 		res.Outcome = OutcomeUnchanged
 		return
 	}
-	updated := *existing
-	updated.Enabled = *mut.Enabled
-	updated.UpdatedAt = m.now()
-	if err := m.rules.Update(ctx, &updated); err != nil {
+	if err := m.rules.SetEnabled(ctx, existing.ID, *mut.Enabled); err != nil {
 		fail(res, err)
 		return
 	}
@@ -186,11 +201,12 @@ func (m *RuleMutator) deleteRule(ctx context.Context, res *MutationResult, exist
 	res.Outcome = OutcomeDeleted
 }
 
-// setParams replaces the params of the rule's fault spec, then re-saves the
-// rule so its service's generation bumps and pollers recompile the spec. It
-// is a two-step write, not a transaction: UpdateSpec first, then the rule's
-// Update for the generation bump. A failure between them (the rule's Update
-// failing) reports OutcomeFailed with the spec already changed and no bump;
+// setParams replaces the params of the rule's fault spec, then touches the
+// rule so its service's generation bumps and pollers recompile the spec. The
+// touch writes no rule column but updated_at, so it cannot undo an edit to
+// the rule made since it was read. It is a two-step write, not a
+// transaction: UpdateSpec first, then the rule's Touch for the generation
+// bump. A failure between them (the Touch failing) reports OutcomeFailed with the spec already changed and no bump;
 // instances pick the new params up at the service's next generation.
 // Refusals and failures before the first write, none of which write:
 //   - absent rule, or a rule whose action is not fault_spec: OutcomeFailed;
@@ -201,8 +217,8 @@ func (m *RuleMutator) deleteRule(ctx context.Context, res *MutationResult, exist
 //   - listing or loading the compositions fails: OutcomeFailed;
 //   - params the fault catalog rejects (UpdateSpec): OutcomeFailed.
 //
-// Params equal to the stored ones as JSON (whitespace ignored) are
-// OutcomeUnchanged.
+// Params equal to the stored ones as JSON values (whitespace and object key
+// order ignored) are OutcomeUnchanged.
 func (m *RuleMutator) setParams(ctx context.Context, res *MutationResult, mut Mutation, existing *model.Rule, all []*model.Rule) {
 	if existing == nil {
 		fail(res, fmt.Errorf("rule %s/%s not found", res.Service, res.Name))
@@ -249,9 +265,7 @@ func (m *RuleMutator) setParams(ctx context.Context, res *MutationResult, mut Mu
 		fail(res, err)
 		return
 	}
-	touch := *existing
-	touch.UpdatedAt = m.now()
-	if err := m.rules.Update(ctx, &touch); err != nil {
+	if err := m.rules.Touch(ctx, existing.ID); err != nil {
 		fail(res, err)
 		return
 	}
@@ -348,12 +362,25 @@ func sameRule(a, b *model.Rule) bool {
 	return *ca == *cb
 }
 
-// jsonEqual compares two JSON documents byte-for-byte after json.Compact;
-// either failing to compact counts as different.
+// jsonEqual reports whether two JSON documents hold the same value, whatever
+// their whitespace and object key order: Postgres JSONB returns a spec's
+// params with its own key order. Numbers are compared as written (json.Number),
+// so 1 and 1.0 differ. Either failing to decode counts as different.
 func jsonEqual(a, b json.RawMessage) bool {
-	var ba, bb bytes.Buffer
-	if json.Compact(&ba, a) != nil || json.Compact(&bb, b) != nil {
-		return false
+	da, errA := decodeJSON(a)
+	db, errB := decodeJSON(b)
+	return errA == nil && errB == nil && reflect.DeepEqual(da, db)
+}
+
+func decodeJSON(raw json.RawMessage) (any, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		return nil, err
 	}
-	return bytes.Equal(ba.Bytes(), bb.Bytes())
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, fmt.Errorf("trailing data after the JSON value")
+	}
+	return v, nil
 }

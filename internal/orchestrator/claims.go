@@ -4,6 +4,7 @@ import (
 	"context"
 	"slices"
 	"sync"
+	"time"
 
 	"manteion-go/internal/model"
 )
@@ -174,6 +175,52 @@ func (o *Orchestrator) endClaimSnapshot(ctx context.Context, phaseID string, cla
 		return true, nil, nil
 	}
 	return true, pws, nil
+}
+
+// endWriteBackoff spaces the retries of a phase's ending status write.
+var endWriteBackoff = []time.Duration{200 * time.Millisecond, 500 * time.Millisecond, time.Second, 2 * time.Second}
+
+// endClaimSnapshotRetried is endClaimSnapshot with the status write retried
+// when it fails. By the time an ending path makes this write it has already
+// cancelled the phase's poller and stopped its load (snapshotForEnd, then the
+// stops in endPhaseClaimed), so a write that fails once must not be the end
+// of it: the phase would stay in its status, its rules still served, with
+// nothing left to finish it before the next start-up's Recover. The phase
+// lock is taken per attempt, not held across the waits. A cas that reports
+// "not mine" (false, nil) is final and not retried.
+func (o *Orchestrator) endClaimSnapshotRetried(ctx context.Context, phaseID string, claim claimToken, cas func() (bool, error)) (bool, []model.PhaseWorkflow, error) {
+	var done bool
+	var pws []model.PhaseWorkflow
+	err := retryWithBackoff(ctx, endWriteBackoff, func() error {
+		var err error
+		done, pws, err = o.endClaimSnapshot(ctx, phaseID, claim, cas)
+		return err
+	}, func(attempt int, err error) {
+		o.logger.Warn("orchestrator: finish phase: status write failed; retrying",
+			"phase_id", phaseID, "attempt", attempt, "error", err)
+	})
+	return done, pws, err
+}
+
+// retryWithBackoff calls fn until it returns nil, the waits in backoff are
+// used up (len(backoff)+1 calls at most) or ctx ends during a wait, and
+// returns fn's last error. onRetry, when not nil, is told of each failure
+// that will be retried.
+func retryWithBackoff(ctx context.Context, backoff []time.Duration, fn func() error, onRetry func(attempt int, err error)) error {
+	for attempt := 0; ; attempt++ {
+		err := fn()
+		if err == nil || attempt >= len(backoff) {
+			return err
+		}
+		if onRetry != nil {
+			onRetry(attempt+1, err)
+		}
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(backoff[attempt]):
+		}
+	}
 }
 
 // snapshotForEnd is the first half of a terminal transition's teardown, taken

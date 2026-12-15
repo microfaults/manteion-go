@@ -494,11 +494,11 @@ func (o *Orchestrator) endPhaseClaimed(ctx context.Context, phaseID, status, rea
 	// winner-only discipline holds across BOTH hops. A failed/cancelled/skipped
 	// recording phase skips the barrier (it never drains).
 	if status == "completed" && p.PersistCache {
-		won, dpws, err := o.endClaimSnapshot(ctx, phaseID, claim, func() (bool, error) {
+		won, dpws, err := o.endClaimSnapshotRetried(ctx, phaseID, claim, func() (bool, error) {
 			return o.experiments.TransitionPhase(ctx, phaseID, "draining", from...)
 		})
 		if err != nil {
-			o.logger.Error("orchestrator: finish phase: transition to draining failed",
+			o.logger.Error("orchestrator: finish phase: transition to draining failed after retries; the phase keeps its status with its poller cancelled, until it is stopped again or manteion restarts",
 				"phase_id", phaseID, "error", err)
 			return false
 		}
@@ -538,14 +538,14 @@ func (o *Orchestrator) endPhaseClaimed(ctx context.Context, phaseID, status, rea
 		pull = o.pullFidelity(ctx, p)
 	}
 
-	transitioned, final, err := o.endClaimSnapshot(ctx, phaseID, claim, func() (bool, error) {
+	transitioned, final, err := o.endClaimSnapshotRetried(ctx, phaseID, claim, func() (bool, error) {
 		if status == "failed" {
 			return o.experiments.FailPhase(ctx, phaseID, reason, from...)
 		}
 		return o.experiments.TransitionPhase(ctx, phaseID, status, from...)
 	})
 	if err != nil {
-		o.logger.Error("orchestrator: finish phase: transition failed",
+		o.logger.Error("orchestrator: finish phase: transition failed after retries; the phase keeps its status with its poller cancelled and its load stopped, until it is stopped again or manteion restarts",
 			"phase_id", phaseID, "status", status, "error", err)
 		return false
 	}
