@@ -2,6 +2,8 @@ package orchestrator
 
 import (
 	"context"
+	"fmt"
+	"log/slog"
 	"time"
 
 	"manteion-go/internal/model"
@@ -17,16 +19,19 @@ type drainTarget struct {
 
 // runDrainBarrier is the winner-only body of a recording phase's drain (the
 // caller already CAS'd running → draining). It stops attacks and the poller so
-// no new records are generated, bumps the rule version so the recording rule
-// drops from the poll set (the SDK's drain tracker then flushes + reports),
-// waits (bounded) for every expected instance, and persists the outcome.
+// no new records are generated; bumps the generation of every service the phase
+// records — no longer 'running', the phase has dropped their record rule from
+// the materialized desired state, and the bump wakes their held long-polls so
+// the SDK's drain tracker sees the rule go and flushes + reports — and waits,
+// bounded and non-fatally, for the fleet to observe the bump (the drain report
+// stays the real acknowledgement); waits (bounded) for every expected
+// instance's report; and persists the outcome.
 func (o *Orchestrator) runDrainBarrier(ctx context.Context, p *model.ExperimentPhase, pws []model.PhaseWorkflow) {
 	o.cancelPoller(p.ID)
-	o.stopZeusAttacks(ctx, pws)
-	o.stopPhaseRuns(ctx, pws)
-	if err := o.rules.BumpVersion(ctx); err != nil {
-		o.logger.Warn("orchestrator: drain: bump version failed", "phase_id", p.ID, "error", err)
-	}
+	o.stopZeusAttacks(ctx, p.ID, pws, nil, slog.LevelWarn)
+	o.stopPhaseRuns(ctx, p.ID, pws, nil)
+	targets, _ := o.bumpDesired(ctx, p) // a failed bump is logged per service
+	o.awaitConvergedNonFatal(ctx, p, targets, "drain")
 
 	result := o.awaitDrain(ctx, p)
 	if err := o.experiments.UpsertPhaseDrain(ctx, p.ID, result); err != nil {
@@ -135,7 +140,11 @@ func (o *Orchestrator) classifyDrainTimeout(ctx context.Context, p *model.Experi
 // mid-phase or have since deregistered).
 func (o *Orchestrator) expectedDrainSet(ctx context.Context, p *model.ExperimentPhase) map[string]drainTarget {
 	expected := map[string]drainTarget{}
-	for _, svc := range o.experimentFrozenServices(ctx, p.ExperimentID) {
+	frozen, err := o.experimentFrozenServices(ctx, p.ExperimentID)
+	if err != nil {
+		o.logger.Warn("orchestrator: drain: list phases failed", "experiment_id", p.ExperimentID, "error", err)
+	}
+	for _, svc := range frozen {
 		instances, err := o.controller.InstancesForService(ctx, svc)
 		if err != nil {
 			o.logger.Warn("orchestrator: drain: list instances failed", "service", svc, "error", err)
@@ -156,11 +165,10 @@ func (o *Orchestrator) expectedDrainSet(ctx context.Context, p *model.Experiment
 // experimentFrozenServices is the set of services frozen anywhere in the
 // experiment — the services its baseline records (MANT-4) and thus the services
 // whose instances owe drain reports.
-func (o *Orchestrator) experimentFrozenServices(ctx context.Context, experimentID string) []string {
+func (o *Orchestrator) experimentFrozenServices(ctx context.Context, experimentID string) ([]string, error) {
 	phases, err := o.experiments.ListPhasesForExperiment(ctx, experimentID)
 	if err != nil {
-		o.logger.Warn("orchestrator: drain: list phases failed", "experiment_id", experimentID, "error", err)
-		return nil
+		return nil, fmt.Errorf("list the phases of experiment %q: %w", experimentID, err)
 	}
 	seen := map[string]bool{}
 	var svcs []string
@@ -172,5 +180,5 @@ func (o *Orchestrator) experimentFrozenServices(ctx context.Context, experimentI
 			}
 		}
 	}
-	return svcs
+	return svcs, nil
 }

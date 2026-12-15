@@ -12,7 +12,7 @@ import (
 // returns the persisted verdict.
 func finishIsolationVerdict(t *testing.T, o *Orchestrator, exp, isoID string, snap *atroposdk.FidelitySnapshot) {
 	t.Helper()
-	sdk := newFakeSDK(t, true)
+	sdk := newFakeSDK(t)
 	sdk.fidelity = snap
 	registerSDK(t, "frontend", sdk.server.URL)
 	if !o.finishPhase(context.Background(), isoID, "completed", "running") {
@@ -145,7 +145,7 @@ func TestFinishPhase_VerdictValidCleanRun(t *testing.T) {
 // drive collision detection deterministically.
 func ingestSig(t *testing.T, o *Orchestrator, exp, phase, service, instance string, batchSeq int, key, sha string) {
 	t.Helper()
-	_, err := o.cacheStore.Ingest(exp, phase, service, instance, batchSeq,
+	_, err := o.cacheStore.Ingest(exp, phase, service, instance, 0, batchSeq,
 		[]atroposdk.CacheBoxWireEntry{{Key: key, StatusCode: 200, ResponseBodySHA256: sha}})
 	if err != nil {
 		t.Fatalf("ingest: %v", err)

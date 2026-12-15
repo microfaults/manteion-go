@@ -41,6 +41,9 @@ func NewExperimentRepo(db *sql.DB) *ExperimentRepo {
 // (Page, the pagination request shape, lives in helpers.go.)
 type ExperimentFilter struct {
 	Status string
+	// CreatedBy keeps only experiments whose created_by equals it exactly
+	// (the demo lists its own runs by "manteion-demo"). ANDed with Status.
+	CreatedBy string
 }
 
 // =========================================================================
@@ -99,12 +102,20 @@ func (r *ExperimentRepo) List(ctx context.Context, f ExperimentFilter, p Page) (
 	}
 
 	args := []any{p.Limit, p.Offset}
-	where := ""
+	var conds []string
 	if f.Status != "" {
 		// status::text keeps the comparison graceful for unknown filter
 		// values (matches nothing) instead of a 22P02 enum-cast error.
-		where = "WHERE status::text = $3"
 		args = append(args, f.Status)
+		conds = append(conds, fmt.Sprintf("status::text = $%d", len(args)))
+	}
+	if f.CreatedBy != "" {
+		args = append(args, f.CreatedBy)
+		conds = append(conds, fmt.Sprintf("created_by = $%d", len(args)))
+	}
+	where := ""
+	if len(conds) > 0 {
+		where = "WHERE " + strings.Join(conds, " AND ")
 	}
 
 	rows, err := r.db.QueryContext(ctx, `
@@ -484,17 +495,27 @@ func (r *ExperimentRepo) RunningExperimentIDs(ctx context.Context) ([]string, er
 	return out, rows.Err()
 }
 
-// ListRunningPhases returns every phase currently in status 'running' across
-// all experiments (newest-started first), each with its frozen_services — the
-// input to per-service cache-box rule synthesis (MANT-4). Small in practice:
-// at most one running phase per active experiment.
+// ListRunningPhases returns every phase currently in status 'running' whose
+// experiment is 'running' too, across all experiments (newest-started first,
+// phases started in the same instant by id; a phase left running under an
+// experiment that ended, by a cancel or stop that failed part-way, is not
+// listed), each with its frozen_services — the input to per-service cache-box rule
+// synthesis (MANT-4) and to the freeze config and replay set derived from the
+// phase that freezes a service. The order is total on purpose: callers take the
+// first phase that freezes a service, that choice feeds the materialized
+// document whose ETag hashes it, and a tie left to the scan follows physical
+// position, which every UPDATE and the choice of plan change. Small in
+// practice: the scheduler runs an experiment's phases one at a time, though
+// an operator can start any pending phase directly, so an experiment can have
+// several running at once.
 func (r *ExperimentRepo) ListRunningPhases(ctx context.Context) ([]*model.ExperimentPhase, error) {
 	rows, err := r.db.QueryContext(ctx, `
-		SELECT id, experiment_id, name, position, status, frozen_services,
-			persist_cache, started_at, completed_at, failure_reason
-		FROM experiment_phases
-		WHERE status = 'running'
-		ORDER BY started_at DESC NULLS LAST`)
+		SELECT p.id, p.experiment_id, p.name, p.position, p.status, p.frozen_services,
+			p.persist_cache, p.started_at, p.completed_at, p.failure_reason
+		FROM experiment_phases p
+		JOIN experiments e ON e.id = p.experiment_id AND e.status = 'running'
+		WHERE p.status = 'running'
+		ORDER BY p.started_at DESC NULLS LAST, p.id`)
 	if err != nil {
 		return nil, fmt.Errorf("list running phases: %w", err)
 	}
@@ -504,6 +525,53 @@ func (r *ExperimentRepo) ListRunningPhases(ctx context.Context) ([]*model.Experi
 		p, err := scanPhaseRow(rows)
 		if err != nil {
 			return nil, fmt.Errorf("scan running phase: %w", err)
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+// ListStrandedPhases returns every phase still in flight (running, paused or
+// draining) under an experiment that has ended (completed, failed or
+// cancelled), by id: what a cancel or stop that failed part-way leaves
+// behind. Nothing is served for such a phase (ListRunningPhases and
+// RuleRepo.ForService join on the experiment's status), but its load, its open
+// fault events and its exit bump wait for its terminal transition, which
+// Recover runs at start-up.
+func (r *ExperimentRepo) ListStrandedPhases(ctx context.Context) ([]*model.ExperimentPhase, error) {
+	return r.listPhasesOfEndedExperiments(ctx, "stranded", `p.status IN ('running','paused','draining')`)
+}
+
+// ListPendingPhasesOfEndedExperiments returns every phase still pending under
+// an experiment that has ended (completed, failed or cancelled), by id: what
+// a cancel or stop that stopped before skipping them leaves behind. Such a
+// phase never ran, so it has no load and no fault events; Recover skips it at
+// start-up as the cancel would have.
+func (r *ExperimentRepo) ListPendingPhasesOfEndedExperiments(ctx context.Context) ([]*model.ExperimentPhase, error) {
+	return r.listPhasesOfEndedExperiments(ctx, "pending", `p.status = 'pending'`)
+}
+
+// listPhasesOfEndedExperiments returns the phases matching phaseCond (a fixed
+// condition on p.status) under completed, failed or cancelled experiments, by
+// id; what names them in errors.
+func (r *ExperimentRepo) listPhasesOfEndedExperiments(ctx context.Context, what, phaseCond string) ([]*model.ExperimentPhase, error) {
+	rows, err := r.db.QueryContext(ctx, `
+		SELECT p.id, p.experiment_id, p.name, p.position, p.status, p.frozen_services,
+			p.persist_cache, p.started_at, p.completed_at, p.failure_reason
+		FROM experiment_phases p
+		JOIN experiments e ON e.id = p.experiment_id
+		WHERE `+phaseCond+`
+			AND e.status IN ('completed','failed','cancelled')
+		ORDER BY p.id`)
+	if err != nil {
+		return nil, fmt.Errorf("list %s phases of ended experiments: %w", what, err)
+	}
+	defer rows.Close()
+	var out []*model.ExperimentPhase
+	for rows.Next() {
+		p, err := scanPhaseRow(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan %s phase of an ended experiment: %w", what, err)
 		}
 		out = append(out, p)
 	}
@@ -562,6 +630,27 @@ func (r *ExperimentRepo) ActiveCacheBoxPhaseForService(ctx context.Context, serv
 		}
 	}
 	return nil, nil
+}
+
+// FrozenServiceForService returns the running phase that freezes service and
+// that phase's cache-box config for it (the replay half of
+// ActiveCacheBoxPhaseForService: the same running phases in the same order,
+// the first that freezes the service wins), or nil, nil when the service is not
+// frozen right now. Recording is not freezing: a service that is only being
+// recorded into a running baseline (persist_cache) is not frozen.
+func (r *ExperimentRepo) FrozenServiceForService(ctx context.Context, service string) (*model.ExperimentPhase, *model.CacheBoxConfig, error) {
+	running, err := r.ListRunningPhases(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, p := range running {
+		for i := range p.FrozenServices {
+			if p.FrozenServices[i].Service == service {
+				return p, &p.FrozenServices[i], nil
+			}
+		}
+	}
+	return nil, nil, nil
 }
 
 // cacheBoxRuleContext builds a resolved rule context from a frozen-service

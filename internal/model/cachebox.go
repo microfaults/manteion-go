@@ -98,10 +98,18 @@ func normalizeKeyHeaders(headers []string) []string {
 // on (key_strategy, key_headers) — record and replay of that service must
 // derive keys identically (INV-2). Empty key_strategy resolves to the default
 // before comparison; key_headers are compared case- and order-insensitively.
-func ValidateCacheBoxStrategyAgreement(phases []ExperimentPhase) error {
+//
+// rules are the user-authored rules attached to those phases. A cache-box rule
+// among them compiles with the context of the running phase it is served
+// through, keyed by its own key_strategy and no key headers (ruleconv), so it
+// must agree with its service's frozen-service config the same way: the same
+// resolved strategy, and no key_headers on the config. A rule whose service no
+// phase freezes, and a rule of another type, are not constrained.
+func ValidateCacheBoxStrategyAgreement(phases []ExperimentPhase, rules ...*Rule) error {
 	type keying struct {
 		strategy string
 		headers  []string
+		phase    string // the phase that freezes the service, identified by its name, taken from the first phase in iteration order
 	}
 	seen := make(map[string]keying)
 	for _, p := range phases {
@@ -109,6 +117,7 @@ func ValidateCacheBoxStrategyAgreement(phases []ExperimentPhase) error {
 			k := keying{
 				strategy: ResolveKeyStrategy(fs.KeyStrategy),
 				headers:  normalizeKeyHeaders(fs.KeyHeaders),
+				phase:    p.Name,
 			}
 			prev, ok := seen[fs.Service]
 			if !ok {
@@ -117,14 +126,33 @@ func ValidateCacheBoxStrategyAgreement(phases []ExperimentPhase) error {
 			}
 			if prev.strategy != k.strategy {
 				return fmt.Errorf(
-					"cachebox strategy disagreement for service %q: %q vs %q (all phases touching a service must agree)",
-					fs.Service, prev.strategy, k.strategy)
+					"cachebox strategy disagreement for service %q: phase %q keys with %q, phase %q with %q (all phases touching a service must agree)",
+					fs.Service, prev.phase, prev.strategy, k.phase, k.strategy)
 			}
 			if !slices.Equal(prev.headers, k.headers) {
 				return fmt.Errorf(
-					"cachebox key_headers disagreement for service %q: %v vs %v",
-					fs.Service, prev.headers, k.headers)
+					"cachebox key_headers disagreement for service %q: phase %q keys with %v, phase %q with %v",
+					fs.Service, prev.phase, prev.headers, k.phase, k.headers)
 			}
+		}
+	}
+	for _, r := range rules {
+		if r == nil || r.Action.Type != "cachebox" || r.Action.CacheBox == nil {
+			continue
+		}
+		cfg, ok := seen[r.Service]
+		if !ok {
+			continue
+		}
+		if strat := ResolveKeyStrategy(r.Action.CacheBox.KeyStrategy); strat != cfg.strategy {
+			return fmt.Errorf(
+				"cachebox rule %q (%s) for service %q keys with %q, but phase %q freezes %q keying with %q (a cache-box rule must key like its service's freeze)",
+				r.Name, r.ID, r.Service, strat, cfg.phase, r.Service, cfg.strategy)
+		}
+		if len(cfg.headers) > 0 {
+			return fmt.Errorf(
+				"cachebox rule %q (%s) for service %q keys with no key_headers, but phase %q freezes %q keying with key_headers %v (a cache-box rule must key like its service's freeze)",
+				r.Name, r.ID, r.Service, cfg.phase, r.Service, cfg.headers)
 		}
 	}
 	return nil

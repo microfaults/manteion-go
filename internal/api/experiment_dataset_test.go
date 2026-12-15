@@ -16,6 +16,7 @@ import (
 	"manteion-go/internal/atropos"
 	"manteion-go/internal/cachestore"
 	"manteion-go/internal/db"
+	"manteion-go/internal/desired"
 	"manteion-go/internal/id"
 	"manteion-go/internal/model"
 	"manteion-go/internal/orchestrator"
@@ -165,10 +166,11 @@ func TestPhaseWorkflowDatasets(t *testing.T) {
 	// runs its phases driver-less (auto-complete), which is all the start
 	// tests need — they pin that the preflight gates the orchestrator call.
 	orch := orchestrator.New(
-		expRepo, store.NewRuleRepo(database), store.NewFaultRepo(database),
+		expRepo, store.NewRuleRepo(database, nil), store.NewFaultRepo(database),
 		store.NewWorkloadRepo(database), wfRepo,
 		controller, nil, nil, cachestore.New(t.TempDir()),
-		store.NewPhaseFaultEventRepo(database), logger,
+		store.NewPhaseFaultEventRepo(database), store.NewReplayArtifactRepo(database),
+		desired.NewGenerations(store.NewGenerationRepo(database), desired.NewBroker()), logger,
 	)
 	orch.WithPollInterval(20 * time.Millisecond)
 
@@ -480,6 +482,10 @@ func TestPhaseWorkflowDatasets(t *testing.T) {
 			t.Errorf("start phase with expiring dataset: status=%d body=%s, want 422 dataset_expiring", w.Code, w.Body.String())
 		}
 
+		// A phase is started only under a running experiment.
+		if ok, err := expRepo.TransitionExperiment(ctx, expID, "running", "planned"); err != nil || !ok {
+			t.Fatalf("experiment -> running: transitioned=%v err=%v", ok, err)
+		}
 		fz.set(zeusDataset("ds-a", 86400, now))
 		w = call(s.handleStartPhase, http.MethodPost, path, "", pv)
 		if w.Code != http.StatusAccepted {

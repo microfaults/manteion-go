@@ -10,7 +10,11 @@
 //  2. a per-experiment lock serializing the phase scheduler
 //     (advanceExperiment) so concurrent phase completions can't double-start;
 //  3. a single terminal path (finishPhase, runner.go) whose CAS winner runs
-//     all side effects — teardown, harvest, rollup — exactly once.
+//     the side effects that must happen once — verdict, generation bump,
+//     harvest, rollup — exactly once; the idempotent teardown (poller, zeus
+//     load) and the read-only fidelity pull run just before the CAS, while the
+//     phase still holds its status, and the winner sweeps the load again after
+//     it (claims.go).
 //
 // Experiment-level pause is DERIVED state: the experiment_status enum has no
 // 'paused' label (phase_status does, deliberately). PauseExperiment pauses
@@ -29,6 +33,7 @@ import (
 
 	"manteion-go/internal/atrocontrol"
 	"manteion-go/internal/cachestore"
+	"manteion-go/internal/desired"
 	"manteion-go/internal/model"
 	"manteion-go/internal/promql"
 	"manteion-go/internal/store"
@@ -36,8 +41,10 @@ import (
 )
 
 // Orchestrator drives experiment execution: starting/stopping phases,
-// pushing rules, freezing cache-box services, supervising zeus attacks,
-// harvesting results, and updating phase status as the experiment progresses.
+// writing the desired state they imply (replay-set artifacts, generation
+// bumps) and waiting for the SDK fleet to converge on it, supervising zeus
+// attacks, harvesting results, and updating phase status as the experiment
+// progresses.
 type Orchestrator struct {
 	experiments *store.ExperimentRepo
 	rules       *store.RuleRepo
@@ -49,6 +56,8 @@ type Orchestrator struct {
 	zeusClient  *zeus.Client
 	cacheStore  *cachestore.Store
 	faultEvents *store.PhaseFaultEventRepo
+	artifacts   *store.ReplayArtifactRepo // replay sets assigned to frozen (phase, service) pairs
+	generations *desired.Generations      // per-service desired-state generations, bumped on phase transitions
 	logger      *slog.Logger
 
 	maxPollDuration time.Duration
@@ -64,6 +73,17 @@ type Orchestrator struct {
 	drainPollInterval     time.Duration
 	allowDegradedBaseline bool
 
+	// Convergence barrier (contract §4). convergeTimeout bounds how long a
+	// phase entry waits for the fleet to observe its bump (fatal) and an exit
+	// or drain waits (logged); convergePollInterval is how often the barrier
+	// re-reads the observed state.
+	convergeTimeout      time.Duration
+	convergePollInterval time.Duration
+
+	// reconcileBudget bounds how long Recover keeps asking zeus about one
+	// workflow run that it does not answer for (reconcileOneRun).
+	reconcileBudget time.Duration
+
 	// zeusDatasetID is the dataset a workflow run binds to when its
 	// phase_workflows row carries no dataset_id of its own
 	// (MANTEION_ZEUS_DATASET_ID). Empty means "no dataset", which zeus
@@ -73,9 +93,12 @@ type Orchestrator struct {
 	// declares a data_schema.
 	zeusDatasetID string
 
-	mu       sync.Mutex
-	running  map[string]context.CancelFunc // phase ID → poller cancel
-	expLocks map[string]*sync.Mutex        // experiment ID → scheduler serializer
+	mu         sync.Mutex
+	running    map[string]context.CancelFunc // phase ID → poller cancel
+	expLocks   map[string]*sync.Mutex        // experiment ID → scheduler serializer
+	phaseLocks map[string]*sync.Mutex        // phase ID → status CAS + claim serializer (claims.go)
+	claims     map[string]claimToken         // phase ID → the current entry's claim (claims.go)
+	claimSeq   claimToken                    // the last claim token issued
 }
 
 // New constructs an Orchestrator.
@@ -90,28 +113,37 @@ func New(
 	zeusClient *zeus.Client,
 	cs *cachestore.Store,
 	faultEvents *store.PhaseFaultEventRepo,
+	artifacts *store.ReplayArtifactRepo,
+	gens *desired.Generations,
 	logger *slog.Logger,
 ) *Orchestrator {
 	return &Orchestrator{
-		experiments:       experiments,
-		rules:             rules,
-		faults:            faults,
-		workloads:         workloads,
-		workflows:         workflows,
-		controller:        controller,
-		prom:              prom,
-		zeusClient:        zeusClient,
-		cacheStore:        cs,
-		faultEvents:       faultEvents,
-		logger:            logger,
-		maxPollDuration:   defaultMaxPollDuration,
-		pollInterval:      defaultZeusPollInterval,
-		pollGrace:         defaultPollGrace,
-		autoComplete:      true,
-		drainTimeout:      30 * time.Second,
-		drainPollInterval: 200 * time.Millisecond,
-		running:           make(map[string]context.CancelFunc),
-		expLocks:          make(map[string]*sync.Mutex),
+		experiments:          experiments,
+		rules:                rules,
+		faults:               faults,
+		workloads:            workloads,
+		workflows:            workflows,
+		controller:           controller,
+		prom:                 prom,
+		zeusClient:           zeusClient,
+		cacheStore:           cs,
+		faultEvents:          faultEvents,
+		artifacts:            artifacts,
+		generations:          gens,
+		logger:               logger,
+		maxPollDuration:      defaultMaxPollDuration,
+		pollInterval:         defaultZeusPollInterval,
+		pollGrace:            defaultPollGrace,
+		autoComplete:         true,
+		drainTimeout:         30 * time.Second,
+		drainPollInterval:    200 * time.Millisecond,
+		convergeTimeout:      defaultConvergeTimeout,
+		convergePollInterval: defaultConvergePollInterval,
+		reconcileBudget:      defaultReconcileBudget,
+		running:              make(map[string]context.CancelFunc),
+		expLocks:             make(map[string]*sync.Mutex),
+		phaseLocks:           make(map[string]*sync.Mutex),
+		claims:               make(map[string]claimToken),
 	}
 }
 
@@ -121,6 +153,34 @@ func (o *Orchestrator) WithDrainTimeout(d time.Duration) { o.drainTimeout = d }
 
 // WithDrainPollInterval overrides how often the drain gate re-checks (test seam).
 func (o *Orchestrator) WithDrainPollInterval(d time.Duration) { o.drainPollInterval = d }
+
+// WithConvergeTimeout overrides how long a phase transition waits for the
+// fleet to converge on its bump (MANTEION_CONVERGE_TIMEOUT, default 30s): fatal
+// at entry and resume, logged at exit and drain.
+func (o *Orchestrator) WithConvergeTimeout(d time.Duration) { o.convergeTimeout = d }
+
+// WithConvergePollInterval overrides how often the convergence barrier
+// re-reads the fleet's observed state (test seam; default 500ms). Zero or less
+// keeps the default: the barrier must never spin.
+func (o *Orchestrator) WithConvergePollInterval(d time.Duration) {
+	if d <= 0 {
+		d = defaultConvergePollInterval
+	}
+	o.convergePollInterval = d
+}
+
+// WithReconcileBudget overrides how long the whole of Recover keeps asking
+// zeus about workflow runs while zeus does not answer (default 20s): one
+// deadline, set when Recover starts, shared by every run it checks. Each call
+// is bounded by 5s, with backoff 1, 2, 4, 8s between a run's calls; a run
+// reached after the deadline is handed to its poller unchecked. Zero or less
+// keeps the default.
+func (o *Orchestrator) WithReconcileBudget(d time.Duration) {
+	if d <= 0 {
+		d = defaultReconcileBudget
+	}
+	o.reconcileBudget = d
+}
 
 // WithAllowDegradedBaseline lets isolation phases start from a degraded
 // recording (MANTEION_ALLOW_DEGRADED_BASELINE).
@@ -218,6 +278,11 @@ func (o *Orchestrator) StartExperiment(ctx context.Context, experimentID string)
 	if err := o.checkServiceOverlap(ctx, experimentID); err != nil {
 		return err
 	}
+	// Every user-authored cache-box rule keys like its service's freeze
+	// (MANT-4(d)); refused before the claim, so the experiment stays planned.
+	if err := o.checkCacheBoxRuleAgreement(ctx, experimentID); err != nil {
+		return err
+	}
 
 	// Atomically claim planned → running so two concurrent starts can't both
 	// walk the scheduler believing they own the kickoff.
@@ -278,8 +343,11 @@ func (o *Orchestrator) PauseExperiment(ctx context.Context, experimentID string)
 }
 
 // ResumeExperiment resumes a paused experiment: every paused phase is
-// restarted (rules re-pushed, attacks re-launched, poller respawned), then
-// the scheduler re-walks in case the experiment stalled between phases.
+// restarted (its services bumped back onto the phase's desired state and the
+// fleet waited on, attacks re-launched, poller respawned), then the scheduler
+// re-walks in case the experiment stalled between phases. When no phase
+// resumes, the first resume failure is returned (a phase whose fleet did not
+// converge stays paused).
 func (o *Orchestrator) ResumeExperiment(ctx context.Context, experimentID string) error {
 	lk := o.experimentLock(experimentID)
 	lk.Lock()
@@ -300,6 +368,7 @@ func (o *Orchestrator) ResumeExperiment(ctx context.Context, experimentID string
 		return fmt.Errorf("orchestrator: list phases: %w", err)
 	}
 	resumed := 0
+	var resumeErr error // the first phase resume that failed
 	for _, p := range phases {
 		if p.Status != "paused" {
 			continue
@@ -307,12 +376,18 @@ func (o *Orchestrator) ResumeExperiment(ctx context.Context, experimentID string
 		if err := o.StartPhase(ctx, p.ID); err != nil {
 			o.logger.Warn("orchestrator: resume experiment: resume phase failed",
 				"phase_id", p.ID, "error", err)
+			if resumeErr == nil {
+				resumeErr = err
+			}
 			continue
 		}
 		resumed++
 	}
 	if resumed == 0 {
 		lk.Unlock()
+		if resumeErr != nil {
+			return resumeErr
+		}
 		return invalidState("experiment", experimentID, exp.Status, "paused phase",
 			fmt.Sprintf("orchestrator: experiment %q has no paused phase to resume", experimentID))
 	}
@@ -471,8 +546,23 @@ func (o *Orchestrator) advanceExperiment(ctx context.Context, experimentID strin
 			// StartPhase finalizes the phase as failed on enter-sequence
 			// errors; the resulting finishPhase re-advances asynchronously
 			// and the cascade above collapses the rest.
+			if errors.Is(err, errAgreementUnchecked) {
+				// A transient read failure before the claim decides nothing:
+				// the phase stays pending, and the next advance or a recovery
+				// checks again. Not a failure of the phase.
+				o.logger.Warn("orchestrator: advance: cache-box rule agreement could not be checked; phase left pending",
+					"experiment_id", experimentID, "phase_id", p.ID, "error", err)
+				return
+			}
 			o.logger.Error("orchestrator: advance: start phase failed",
 				"experiment_id", experimentID, "phase_id", p.ID, "error", err)
+			if errors.Is(err, ErrValidation) {
+				// Refused before its claim (a cache-box rule edited since it
+				// was attached), the phase is still pending: fail it with the
+				// refusal, or nothing would ever start it and the experiment
+				// would wait on it forever.
+				o.failPhase(ctx, p.ID, failureReason(err), "pending")
+			}
 		}
 		return
 	}
@@ -529,21 +619,67 @@ func (o *Orchestrator) finalizeExperiment(ctx context.Context, experimentID, sta
 }
 
 // Recover restores in-memory state from the DB after a process restart.
-// For every 'running' experiment:
+// First, the phases a cancel or stop that failed part-way left under an
+// experiment that has ended are ended as it would have: every phase still
+// running, paused or draining is ended as 'skipped' through finishPhase, in a
+// goroutine (its load stopped, its fault events closed, its services
+// bumped), and every pending phase is moved to 'skipped'. Then, for every
+// 'running' experiment:
 //
-//   - 'running' phases get their zeus attacks reconciled (GetAttack with
-//     retries). All attacks lost → the phase is finalized 'failed'; survivors
-//     → the poller goroutine is respawned; no attacks configured → the phase
-//     auto-completes (it has no driver).
+//   - 'running' phases get their zeus drivers reconciled (GetAttack with
+//     retries; GetRun until zeus answers, until one deadline that every run
+//     check of this Recover shares: reconcileBudget from its start). All
+//     drivers lost → the phase is failed in a goroutine; survivors → the
+//     poller goroutine is respawned; no drivers configured → the phase
+//     auto-completes.
 //   - 'draining' phases (a recording phase that crashed mid-barrier) re-enter
 //     the drain barrier and complete — otherwise they wedge forever and
 //     advanceExperiment stalls on them.
 //   - 'paused' phases are left alone; they wait for an explicit resume.
 //
-// Finally the scheduler re-walks each experiment to cover a crash that
-// landed between phases. Recover must be called before the API server
-// starts accepting requests.
+// A shutdown (ctx ending) during a phase's driver checks leaves that phase
+// as it is. Finally the scheduler re-walks each experiment, in a goroutine, to
+// cover a crash that landed between phases. Before it returns, Recover starts
+// no phase, fails none and waits for no convergence (the only phase it changes
+// itself is a pending one of an ended experiment, marked skipped): everything
+// that waits for the fleet runs in the background. Recover must be called
+// before the API server starts accepting requests.
 func (o *Orchestrator) Recover(ctx context.Context) error {
+	// One deadline for every zeus check of a workflow run below, so that how
+	// long they hold start-up does not grow with the number of runs in flight.
+	runCheckDeadline := time.Now().Add(o.reconcileBudget)
+
+	// Nothing is served for a stranded phase any more, but nothing else would
+	// ever end it. On a background context like the goroutines below: the zeus
+	// stops and the exit bump's wait must not hold up start-up. A failed read
+	// leaves them for the next start, as before this sweep existed.
+	stranded, err := o.experiments.ListStrandedPhases(ctx)
+	if err != nil {
+		o.logger.Error("orchestrator: recover: list phases stranded under ended experiments failed",
+			"error", err)
+	}
+	for _, p := range stranded {
+		o.logger.Warn("orchestrator: recover: phase still in flight under an ended experiment; skipping it",
+			"phase_id", p.ID, "experiment_id", p.ExperimentID, "status", p.Status)
+		go o.finishPhase(context.Background(), p.ID, "skipped", "running", "paused", "draining")
+	}
+	// A pending phase never ran: no load, no fault events, nothing served. It
+	// is skipped with the same transition terminateExperiment gives it.
+	pending, err := o.experiments.ListPendingPhasesOfEndedExperiments(ctx)
+	if err != nil {
+		o.logger.Error("orchestrator: recover: list pending phases of ended experiments failed",
+			"error", err)
+	}
+	for _, p := range pending {
+		if _, err := o.experiments.TransitionPhase(ctx, p.ID, "skipped", "pending"); err != nil {
+			o.logger.Warn("orchestrator: recover: skip pending phase of an ended experiment failed",
+				"phase_id", p.ID, "experiment_id", p.ExperimentID, "error", err)
+			continue
+		}
+		o.logger.Info("orchestrator: recover: pending phase of an ended experiment skipped",
+			"phase_id", p.ID, "experiment_id", p.ExperimentID)
+	}
+
 	exps, _, err := o.experiments.List(ctx,
 		store.ExperimentFilter{Status: "running"}, store.Page{Limit: 200})
 	if err != nil {
@@ -567,22 +703,34 @@ func (o *Orchestrator) Recover(ctx context.Context) error {
 				o.logger.Info("orchestrator: recover: paused phase left in place",
 					"phase_id", p.ID)
 			case "running":
-				o.recoverRunningPhase(ctx, p.ID)
+				o.recoverRunningPhase(ctx, p.ID, runCheckDeadline)
 			case "draining":
 				o.recoverDrainingPhase(p.ID)
 			}
 		}
 		// Heal a crash between phases (nothing in flight, next never started).
-		o.advanceExperiment(ctx, exp.ID)
+		// On a background context like the other recovery goroutines: starting
+		// the next phase waits for the fleet to converge on its entry bump, and
+		// the fleet cannot poll before the API server listens, so a start made
+		// here would only time out and fail a healthy experiment.
+		go o.advanceExperiment(context.Background(), exp.ID)
 	}
 	return nil
 }
 
 // recoverRunningPhase reattaches to a phase that was running when the
-// process died: reconcile its persisted attack IDs against zeus and either
-// fail it (all lost), respawn its poller (survivors), or auto-complete it
-// (no attacks were ever configured — a driver-less phase).
-func (o *Orchestrator) recoverRunningPhase(ctx context.Context, phaseID string) {
+// process died: reconcile its persisted driver handles against zeus (a run's
+// checks end by runCheckDeadline, Recover's shared deadline) and either fail
+// it in a goroutine (all lost), respawn its poller (survivors), auto-complete it
+// (nothing was configured to start — a rules-only phase), or fail it when load
+// was configured but no driver handle was recorded: an entry interrupted by
+// the restart, during its convergence wait or before zeus accepted its first
+// driver. That phase never started its load, so completing it would run the
+// verdict and harvest over no traffic and advance the scheduler; it is failed
+// through the normal path instead (nothing to stop; the exit bump makes the
+// instances drop the phase's inputs). A failed phase is terminal, so its
+// reason asks the operator to create a new phase to retry.
+func (o *Orchestrator) recoverRunningPhase(ctx context.Context, phaseID string, runCheckDeadline time.Time) {
 	pws, err := o.experiments.ListPhaseWorkflows(ctx, phaseID)
 	if err != nil {
 		o.logger.Error("orchestrator: recover: list phase workflows failed",
@@ -607,6 +755,15 @@ func (o *Orchestrator) recoverRunningPhase(ctx context.Context, phaseID string) 
 		}
 	}
 
+	if drivers == 0 && len(pws) > 0 {
+		o.logger.Warn("orchestrator: recover: phase has configured load but no driver handle; its entry was interrupted, failing it",
+			"phase_id", phaseID, "workflows", len(pws))
+		// On a background context like the auto-complete below: the exit bump's
+		// wait needs the fleet to poll, and Recover returns before the API
+		// server accepts requests.
+		go o.failPhase(context.Background(), phaseID, recoverInterruptedEntryReason, "running")
+		return
+	}
 	if drivers == 0 {
 		if o.autoComplete {
 			o.logger.Info("orchestrator: recover: phase has no load drivers; auto-completing",
@@ -625,15 +782,27 @@ func (o *Orchestrator) recoverRunningPhase(ctx context.Context, phaseID string) 
 				}
 			}
 			if pw.ZeusRunID != "" {
-				if err := o.reconcileOneRun(ctx, phaseID, pw.ZeusRunID); err != nil {
+				if err := o.reconcileOneRun(ctx, phaseID, pw.ZeusRunID, runCheckDeadline); err != nil {
 					lost = append(lost, fmt.Sprintf("run %s for workflow %s: %v", pw.ZeusRunID, pw.WorkflowID, err))
 				}
 			}
 		}
+		if ctx.Err() != nil {
+			// A shutdown during the checks: a call it cut short says nothing
+			// about the driver, so nothing is failed, and no poller is started
+			// for a process that is stopping. The next start checks again.
+			o.logger.Info("orchestrator: recover: interrupted while checking the phase's zeus drivers; left as it is",
+				"phase_id", phaseID)
+			return
+		}
 		if len(lost) == drivers {
 			o.logger.Warn("orchestrator: recover: all zeus load drivers lost; marking phase failed",
 				"phase_id", phaseID)
-			o.failPhase(ctx, phaseID, fmt.Sprintf("recovery: all %d zeus load drivers lost after restart: %s",
+			// On a background context like the interrupted entry above: the exit
+			// bump's wait needs the fleet to poll, which it cannot before the API
+			// server listens. Recover's scheduler re-walk returns while the phase
+			// is still running; the fail's own re-walk then cascades.
+			go o.failPhase(context.Background(), phaseID, fmt.Sprintf("recovery: all %d zeus load drivers lost after restart: %s",
 				drivers, strings.Join(lost, "; ")), "running")
 			return
 		}
@@ -659,6 +828,20 @@ func (o *Orchestrator) recoverDrainingPhase(phaseID string) {
 		"phase_id", phaseID)
 	go o.finishPhase(context.Background(), phaseID, "completed", "draining")
 }
+
+// recoverInterruptedEntryReason is the failure reason of a running phase that
+// recovery finds with configured load but no driver handle recorded.
+const recoverInterruptedEntryReason = "entry interrupted by a manteion restart; create a new phase to retry"
+
+// The run reconcile's bounds (reconcileOneRun): the default budget for all of
+// Recover's run checks, the bound on each call, and the backoff between a
+// run's calls (the last step repeats).
+const (
+	defaultReconcileBudget = 20 * time.Second
+	reconcileCallTimeout   = 5 * time.Second
+)
+
+var reconcileRunBackoff = [...]time.Duration{1 * time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second}
 
 const reconcileRetries = 3
 
@@ -686,23 +869,64 @@ func (o *Orchestrator) reconcileOneAttack(ctx context.Context, phaseID, attackID
 	return lastErr
 }
 
-// reconcileOneRun calls Zeus.GetRun with retries. Returns nil when zeus still
-// knows the run (the k6 subprocess survives a manteion restart because it
-// runs inside zeus; it is lost only if zeus itself restarted), else the last
-// error.
-func (o *Orchestrator) reconcileOneRun(ctx context.Context, phaseID, runID string) error {
+// reconcileOneRun asks zeus whether it still knows a workflow run (the k6
+// subprocess survives a manteion restart because it runs inside zeus; it is
+// lost only if zeus itself restarted). Only zeus answering that it does not
+// know the run (404, zeus.ErrRunNotFound) returns an error, the driver's
+// "lost" line. Any other failure says nothing about the run (connection
+// refused while zeus is itself restarting, a timeout, a 5xx): it is retried,
+// each call bounded by reconcileCallTimeout and by deadline (Recover's, shared
+// by every run it checks) and the calls spaced by reconcileRunBackoff, until
+// the next wait would reach deadline or ctx ends. A run reached after deadline
+// gets no call. In every such case the run is handed to the phase's poller
+// (nil), which carries on while zeus knows the run and fails the phase on
+// zeus's 404 once it answers.
+func (o *Orchestrator) reconcileOneRun(ctx context.Context, phaseID, runID string, deadline time.Time) error {
 	var lastErr error
-	for attempt := 0; attempt < reconcileRetries; attempt++ {
-		if _, err := o.zeusClient.GetRun(ctx, runID); err == nil {
+	attempts := 0
+	for ctx.Err() == nil && time.Until(deadline) > 0 {
+		attempts++
+		callCtx, cancel := context.WithTimeout(ctx, min(reconcileCallTimeout, time.Until(deadline)))
+		_, err := o.zeusClient.GetRun(callCtx, runID)
+		cancel()
+		if err == nil {
 			return nil
-		} else {
-			lastErr = err
 		}
-		if attempt < reconcileRetries-1 {
-			time.Sleep(reconcileBackoff[attempt])
+		if errors.Is(err, zeus.ErrRunNotFound) {
+			o.logger.Warn("orchestrator: recover: zeus no longer knows run",
+				"phase_id", phaseID, "run_id", runID, "error", err)
+			return err
+		}
+		lastErr = err
+		wait := reconcileRunBackoff[min(attempts, len(reconcileRunBackoff))-1]
+		if wait >= time.Until(deadline) || !sleepCtx(ctx, wait) {
+			break
 		}
 	}
-	o.logger.Warn("orchestrator: recover: zeus run not found after retries",
-		"phase_id", phaseID, "run_id", runID, "error", lastErr)
-	return lastErr
+	switch {
+	case ctx.Err() != nil:
+		// A shutdown, not zeus: the process is about to stop.
+		o.logger.Info("orchestrator: recover: interrupted while asking zeus about run; the poller takes it over",
+			"phase_id", phaseID, "run_id", runID, "attempts", attempts)
+	case attempts == 0:
+		o.logger.Warn("orchestrator: recover: zeus checks reached recovery's deadline; the poller takes run over unchecked",
+			"phase_id", phaseID, "run_id", runID, "budget", o.reconcileBudget)
+	default:
+		o.logger.Warn("orchestrator: recover: zeus did not answer for run by recovery's deadline; the poller takes it over",
+			"phase_id", phaseID, "run_id", runID, "attempts", attempts, "budget", o.reconcileBudget, "error", lastErr)
+	}
+	return nil
+}
+
+// sleepCtx waits d, or less when ctx ends first; it reports whether the whole
+// wait elapsed.
+func sleepCtx(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
 }

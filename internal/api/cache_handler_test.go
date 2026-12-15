@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	atroposdk "git.ucsc.edu/microfaults/atropos-go"
@@ -37,6 +38,30 @@ func postIngest(t *testing.T, s *Server, env ingestEnvelope) *httptest.ResponseR
 	w := httptest.NewRecorder()
 	s.handleCacheIngest(w, req)
 	return w
+}
+
+// postIngestBody posts a raw JSON ingest body. Used where a test must pin the
+// wire names the SDK sends (and the absence of a field) instead of
+// round-tripping through ingestEnvelope's own tags.
+func postIngestBody(t *testing.T, s *Server, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/cache/ingest", bytes.NewReader([]byte(body)))
+	w := httptest.NewRecorder()
+	s.handleCacheIngest(w, req)
+	return w
+}
+
+// ingestOutcome decodes a 200 ingest response into (accepted, duplicate).
+func ingestOutcome(t *testing.T, w *httptest.ResponseRecorder) (accepted int, duplicate bool) {
+	t.Helper()
+	if w.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s, want 200", w.Code, w.Body.String())
+	}
+	var res ingestResult
+	if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	return res.Accepted, res.Duplicate
 }
 
 // TestIngest_RejectsInactivePair pins MANT-3 ingest admission (INV-5): a push
@@ -118,6 +143,112 @@ func TestIngest_RejectsInactivePair(t *testing.T) {
 	w = postIngest(t, newServer(), ingestEnvelope{ExperimentID: "exp-1", PhaseID: "phase-missing", Service: "frontend", Instance: "i1", BatchSeq: 1, Entries: entries})
 	if w.Code != http.StatusNotFound {
 		t.Fatalf("unknown phase: status=%d, want 404", w.Code)
+	}
+}
+
+// TestIngest_EpochInDedupeKey pins desired-state v1 ingest at the wire: the
+// batch's epoch (the instance's start time, unix nanoseconds) is part of the
+// dedupe key. A restarted instance sends batch_seq 1 again under a new epoch
+// and is accepted, a retry under the same epoch is a duplicate, and a body
+// without epoch (an old client) decodes as epoch 0 and keeps the old key.
+func TestIngest_EpochInDedupeKey(t *testing.T) {
+	reader := stubPhaseReader{phases: map[string]*model.ExperimentPhase{
+		"phase-rec": {ID: "phase-rec", ExperimentID: "exp-1", Status: "running", PersistCache: true},
+	}}
+	s := &Server{phaseReader: reader, cacheStore: cachestore.New(t.TempDir()), logger: discardLogger()}
+	entries := []atroposdk.CacheBoxWireEntry{{Key: "k1"}}
+	batch := func(epoch int64) ingestEnvelope {
+		return ingestEnvelope{ExperimentID: "exp-1", PhaseID: "phase-rec", Service: "frontend", Instance: "i1", BatchSeq: 1, Epoch: epoch, Entries: entries}
+	}
+	expect := func(step string, w *httptest.ResponseRecorder, wantAccepted int, wantDuplicate bool) {
+		t.Helper()
+		if acc, dup := ingestOutcome(t, w); acc != wantAccepted || dup != wantDuplicate {
+			t.Fatalf("%s = {accepted:%d duplicate:%v}, want {accepted:%d duplicate:%v}", step, acc, dup, wantAccepted, wantDuplicate)
+		}
+	}
+
+	// The same batch_seq under epoch 1 then epoch 2: the restarted instance's
+	// first batch must not be swallowed as a retry of its previous process's.
+	expect("epoch 1, seq 1", postIngest(t, s, batch(1)), 1, false)
+	expect("epoch 2, seq 1", postIngest(t, s, batch(2)), 1, false)
+	// A retry within the new epoch is still a duplicate.
+	expect("epoch 2, seq 1 retried", postIngest(t, s, batch(2)), 0, true)
+	if got := s.cacheStore.ReceivedCount("exp-1", "phase-rec", "frontend", "i1"); got != 2 {
+		t.Fatalf("received = %d, want 2 (one per accepted epoch, none for the retry)", got)
+	}
+
+	// The wire name is "epoch", what the SDK sends beside batch_seq. A struct
+	// round trip cannot catch a misspelt tag (both sides would agree), so these
+	// bodies are literal JSON.
+	const (
+		epoch7  = `{"service":"frontend","instance":"i2","experiment_id":"exp-1","phase_id":"phase-rec","batch_seq":1,"epoch":7,"entries":[{"key":"k1"}]}`
+		epoch8  = `{"service":"frontend","instance":"i2","experiment_id":"exp-1","phase_id":"phase-rec","batch_seq":1,"epoch":8,"entries":[{"key":"k1"}]}`
+		noEpoch = `{"service":"frontend","instance":"i-old","experiment_id":"exp-1","phase_id":"phase-rec","batch_seq":1,"entries":[{"key":"k1"}]}`
+	)
+	expect("wire epoch 7", postIngestBody(t, s, epoch7), 1, false)
+	expect("wire epoch 7 retried", postIngestBody(t, s, epoch7), 0, true)
+	expect("wire epoch 8", postIngestBody(t, s, epoch8), 1, false)
+	if got := s.cacheStore.ReceivedCount("exp-1", "phase-rec", "frontend", "i2"); got != 2 {
+		t.Fatalf("i2 received = %d, want 2", got)
+	}
+
+	// A body without epoch (an old client) is epoch 0: the old key, so its
+	// retry is a duplicate exactly as before.
+	expect("no epoch, seq 1", postIngestBody(t, s, noEpoch), 1, false)
+	expect("no epoch, seq 1 retried", postIngestBody(t, s, noEpoch), 0, true)
+	if got := s.cacheStore.ReceivedCount("exp-1", "phase-rec", "frontend", "i-old"); got != 1 {
+		t.Fatalf("i-old received = %d, want 1", got)
+	}
+}
+
+// TestIngest_MalformedEpochIs400 pins that epoch gets no leniency the other
+// fields lack: a value that is not a JSON integer is refused with 400 like a
+// malformed batch_seq, and nothing is recorded. The failure this guards against
+// is the silent kind: a decoder that took "7" (or dropped the field) would read
+// the batch as epoch 0, the old client's key, and a restarted instance's batches
+// would again be swallowed as retries of its previous process's. The bodies are
+// literal JSON, for the same reason as in TestIngest_EpochInDedupeKey.
+func TestIngest_MalformedEpochIs400(t *testing.T) {
+	reader := stubPhaseReader{phases: map[string]*model.ExperimentPhase{
+		"phase-rec": {ID: "phase-rec", ExperimentID: "exp-1", Status: "running", PersistCache: true},
+	}}
+	newServer := func() *Server {
+		return &Server{phaseReader: reader, cacheStore: cachestore.New(t.TempDir()), logger: discardLogger()}
+	}
+	body := func(batchSeq, epoch string) string {
+		return `{"service":"frontend","instance":"i1","experiment_id":"exp-1","phase_id":"phase-rec",` +
+			`"batch_seq":` + batchSeq + `,"epoch":` + epoch + `,"entries":[{"key":"k1"}]}`
+	}
+
+	// The well-formed twin is accepted, so a 400 below is the one field's doing.
+	if acc, dup := ingestOutcome(t, postIngestBody(t, newServer(), body("1", "7"))); acc != 1 || dup {
+		t.Fatalf("well-formed body = {accepted:%d duplicate:%v}, want {accepted:1 duplicate:false}", acc, dup)
+	}
+
+	for _, tc := range []struct{ name, batchSeq, epoch string }{
+		{"epoch as a string", "1", `"7"`},
+		{"epoch with a fraction", "1", `7.5`},
+		{"batch_seq as a string (the comparison)", `"1"`, `7`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newServer()
+			w := postIngestBody(t, s, body(tc.batchSeq, tc.epoch))
+			if w.Code != http.StatusBadRequest {
+				t.Fatalf("status=%d body=%s, want 400", w.Code, w.Body.String())
+			}
+			var e struct {
+				Error string `json:"error"`
+			}
+			if err := json.Unmarshal(w.Body.Bytes(), &e); err != nil {
+				t.Fatalf("decode error body: %v", err)
+			}
+			if !strings.HasPrefix(e.Error, "invalid json") {
+				t.Fatalf("error=%q, want the invalid-json refusal", e.Error)
+			}
+			if got := s.cacheStore.ReceivedCount("exp-1", "phase-rec", "frontend", "i1"); got != 0 {
+				t.Fatalf("received = %d, want 0 (a refused body records nothing)", got)
+			}
+		})
 	}
 }
 

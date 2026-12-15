@@ -11,9 +11,11 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"sync"
 
-	"manteion-go/internal/atrocontrol"
 	"manteion-go/internal/cachestore"
+	"manteion-go/internal/desired"
+	"manteion-go/internal/opaharness"
 	"manteion-go/internal/orchestrator"
 	"manteion-go/internal/store"
 	"manteion-go/internal/zeus"
@@ -31,30 +33,45 @@ type ruleVersioner interface {
 
 // Server holds all dependencies for the manteion API.
 type Server struct {
-	logger           *slog.Logger
-	db               *sql.DB
-	dbPing           dbPinger // same as db; separate field so tests can inject a fake
-	rules            *store.RuleRepo
-	rulever          ruleVersioner // same as rules; separate field so tests can inject a fake
-	faults           *store.FaultRepo
-	faultStore       FaultStore
-	faultConfigs     *store.FaultConfigRepo
-	sdk              *store.SDKRepo
-	sdkInstances     sdkInstanceReader // same as sdk; separate field so tests can inject a fake
-	serviceRules     serviceRuleStore  // same as rules; separate field so tests can inject a fake
-	experiments      *store.ExperimentRepo
-	phaseHistory     recentPhaseLister // same as experiments; separate field so tests can inject a fake
-	phaseReader      phaseReader       // same as experiments; separate field so ingest tests can inject a fake
-	phaseFaultEvents *store.PhaseFaultEventRepo
-	workflows        *store.WorkflowRepo
-	workloads        *store.WorkloadRepo
-	policies         *store.PolicyRepo
-	traces           *store.TraceRepo
-	zeus             *zeus.Client
-	intent           atrocontrol.IntentReader
-	orch             *orchestrator.Orchestrator
-	cacheStore       *cachestore.Store
-	broker           *EventBroker
+	logger              *slog.Logger
+	db                  *sql.DB
+	dbPing              dbPinger // same as db; separate field so tests can inject a fake
+	rules               *store.RuleRepo
+	rulever             ruleVersioner // same as rules; separate field so tests can inject a fake
+	faults              *store.FaultRepo
+	faultStore          FaultStore
+	faultConfigs        *store.FaultConfigRepo
+	configDeleter       faultConfigDeleter // same as faultConfigs; separate field so tests can inject a fake
+	sdk                 *store.SDKRepo
+	sdkInstances        sdkInstanceReader       // same as sdk; separate field so tests can inject a fake
+	registry            sdkRegistry             // same as sdk; separate field so tests can inject a fake
+	serviceRules        serviceRuleStore        // same as rules; separate field so tests can inject a fake
+	serviceFaultConfigs serviceFaultConfigStore // same as faultConfigs; separate field so tests can inject a fake
+	experiments         *store.ExperimentRepo
+	phaseHistory        recentPhaseLister // same as experiments; separate field so tests can inject a fake
+	phaseReader         phaseReader       // same as experiments; separate field so ingest tests can inject a fake
+	phaseFaultEvents    *store.PhaseFaultEventRepo
+	workflows           *store.WorkflowRepo
+	workloads           *store.WorkloadRepo
+	policies            *store.PolicyRepo
+	opaPolicies         opaPolicyStore       // the *store.OPAPolicyRepo; an interface so tests can inject a fake
+	policyDecisions     policyDecisionLister // the *store.PolicyDecisionRepo; an interface so tests can inject a fake
+	opa                 opaEvaluator         // the *opaharness.Harness; nil only when the server was built without one (evaluate answers 503)
+	traces              *store.TraceRepo
+	zeus                *zeus.Client
+	generations         *desired.Generations
+	materializer        desiredMaterializer // the *desired.Materializer; separate field so tests can inject a fake
+	orch                *orchestrator.Orchestrator
+	cacheStore          *cachestore.Store
+	artifacts           artifactReader // the *store.ReplayArtifactRepo; an interface so tests can inject a fake
+	broker              *EventBroker
+
+	// shutdown is done once the HTTP server begins shutting down
+	// (BeginShutdown). Created on first use, so a Server literal (as the
+	// handler tests build) works too.
+	shutdownOnce  sync.Once
+	shutdown      context.Context
+	beginShutdown context.CancelFunc
 }
 
 // NewServer creates a new API server with all repository and client dependencies.
@@ -72,37 +89,75 @@ func NewServer(
 	workloads *store.WorkloadRepo,
 	traces *store.TraceRepo,
 	zeusClient *zeus.Client,
-	intent atrocontrol.IntentReader,
+	gens *desired.Generations,
+	mat *desired.Materializer,
 	orch *orchestrator.Orchestrator,
 	cs *cachestore.Store,
+	artifacts *store.ReplayArtifactRepo,
 	policies *store.PolicyRepo,
+	opaPolicies *store.OPAPolicyRepo,
+	policyDecisions *store.PolicyDecisionRepo,
+	harness *opaharness.Harness,
 ) *Server {
-	return &Server{
-		logger:           logger,
-		db:               db,
-		dbPing:           db,
-		rules:            rules,
-		rulever:          rules,
-		faults:           faults,
-		faultStore:       faultStore,
-		faultConfigs:     faultConfigs,
-		sdk:              sdk,
-		sdkInstances:     sdk,
-		serviceRules:     rules,
-		experiments:      experiments,
-		phaseHistory:     experiments,
-		phaseReader:      experiments,
-		phaseFaultEvents: phaseFaultEvents,
-		workflows:        workflows,
-		workloads:        workloads,
-		policies:         policies,
-		traces:           traces,
-		zeus:             zeusClient,
-		intent:           intent,
-		orch:             orch,
-		cacheStore:       cs,
-		broker:           NewEventBroker(),
+	s := &Server{
+		logger:              logger,
+		db:                  db,
+		dbPing:              db,
+		rules:               rules,
+		rulever:             rules,
+		faults:              faults,
+		faultStore:          faultStore,
+		faultConfigs:        faultConfigs,
+		configDeleter:       faultConfigs,
+		sdk:                 sdk,
+		sdkInstances:        sdk,
+		registry:            sdk,
+		serviceRules:        rules,
+		serviceFaultConfigs: faultConfigs,
+		experiments:         experiments,
+		phaseHistory:        experiments,
+		phaseReader:         experiments,
+		phaseFaultEvents:    phaseFaultEvents,
+		workflows:           workflows,
+		workloads:           workloads,
+		policies:            policies,
+		opaPolicies:         opaPolicies,
+		policyDecisions:     policyDecisions,
+		traces:              traces,
+		zeus:                zeusClient,
+		generations:         gens,
+		materializer:        mat,
+		orch:                orch,
+		cacheStore:          cs,
+		artifacts:           artifacts,
+		broker:              gens.Broker(),
 	}
+	// A nil *Harness would make a non-nil interface; keep s.opa nil so the
+	// evaluate handler sees the engine is off.
+	if harness != nil {
+		s.opa = harness
+	}
+	return s
+}
+
+// BeginShutdown ends every held long-poll as if its wait had elapsed, so each
+// re-materializes and answers 304 or 200 at once, stops new polls from holding,
+// and ends every SDK event stream (GET /api/v1/sdk/events; the SDK reconnects
+// after its backoff). The zeus run-events proxy is not affected.
+// http.Server.Shutdown waits for in-flight requests and its budget (10 s in
+// cmd/manteion) is shorter than a hold (up to 60 s); cmd/manteion registers
+// this with http.Server.RegisterOnShutdown. Idempotent.
+func (s *Server) BeginShutdown() {
+	s.shutdownContext()
+	s.beginShutdown()
+}
+
+// shutdownContext is done once BeginShutdown has been called.
+func (s *Server) shutdownContext() context.Context {
+	s.shutdownOnce.Do(func() {
+		s.shutdown, s.beginShutdown = context.WithCancel(context.Background())
+	})
+	return s.shutdown
 }
 
 // Handler returns an http.Handler with all routes registered.
@@ -241,19 +296,31 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.HandleFunc("PATCH /api/v1/policies/{id}/enable", s.handleEnablePolicy)
 	mux.HandleFunc("PATCH /api/v1/policies/{id}/disable", s.handleDisablePolicy)
 
-	// SDK registration & polling
+	// OPA harness: Rego policies over live telemetry that mutate rules
+	// (docs/opa-harness.md). evaluate defaults to a dry run (?apply=false).
+	mux.HandleFunc("POST /api/v1/opa/policies", s.handleCreateOPAPolicy)
+	mux.HandleFunc("GET /api/v1/opa/policies", s.handleListOPAPolicies)
+	mux.HandleFunc("GET /api/v1/opa/policies/{id}", s.handleGetOPAPolicy)
+	mux.HandleFunc("PUT /api/v1/opa/policies/{id}", s.handleUpdateOPAPolicy)
+	mux.HandleFunc("DELETE /api/v1/opa/policies/{id}", s.handleDeleteOPAPolicy)
+	mux.HandleFunc("GET /api/v1/opa/policies/{id}/decisions", s.handleListOPADecisions)
+	mux.HandleFunc("POST /api/v1/opa/policies/{id}/evaluate", s.handleEvaluateOPAPolicy)
+
+	// SDK registration, polling & status reports
 	mux.HandleFunc("POST /api/v1/sdk/register", s.handleRegister)
 	mux.HandleFunc("DELETE /api/v1/sdk/register/{id}", s.handleDeregister)
 	mux.HandleFunc("GET /api/v1/sdk/instances", s.handleListInstances)
 	mux.HandleFunc("GET /api/v1/sdk/instances/{id}", s.handleGetInstance)
 	mux.HandleFunc("POST /api/v1/sdk/instances/{id}/kill-switch", s.handleInstanceKillSwitch)
 	mux.HandleFunc("GET /api/v1/sdk/rules", s.handlePollRules)
+	mux.HandleFunc("POST /api/v1/sdk/status", s.handleSDKStatus)
 	mux.HandleFunc("GET /api/v1/sdk/init", s.handleInit)
 	mux.HandleFunc("GET /api/v1/sdk/events", s.handleSSEEvents)
 
 	// Cache ingest + serve
 	mux.HandleFunc("POST /api/v1/cache/ingest", s.handleCacheIngest)
 	mux.HandleFunc("GET /api/v1/cache/entries", s.handleCacheEntries)
+	mux.HandleFunc("GET /api/v1/cache/artifacts/{id}", s.handleCacheArtifact) // GET also serves HEAD
 	mux.HandleFunc("POST /api/v1/sdk/cachebox/drain", s.handleCacheDrain)
 
 	// Zeus proxy — workflow lifecycle (register, validate, trigger runs, view status).

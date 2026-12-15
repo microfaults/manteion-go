@@ -1,6 +1,9 @@
 package model
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestKeyStrategyResolveAndVersion(t *testing.T) {
 	if got := ResolveKeyStrategy(""); got != "canonical_v2" {
@@ -87,6 +90,78 @@ func TestExperimentCreate_RejectsStrategyDisagreement(t *testing.T) {
 			}
 			if !tc.wantErr && err != nil {
 				t.Fatalf("unexpected error: %v", err)
+			}
+		})
+	}
+}
+
+// A freeze-vs-freeze disagreement names both phases, so the operator knows
+// which two to reconcile.
+func TestValidateCacheBoxStrategyAgreement_NamesBothPhases(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		a, b   CacheBoxConfig
+		phrase string
+	}{
+		{"strategy", CacheBoxConfig{Service: "cart", KeyStrategy: "exact"}, CacheBoxConfig{Service: "cart", KeyStrategy: "canonical_v2"}, "strategy disagreement"},
+		{"key_headers", CacheBoxConfig{Service: "cart", KeyHeaders: []string{"X-Tenant"}}, CacheBoxConfig{Service: "cart", KeyHeaders: []string{"X-Region"}}, "key_headers disagreement"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateCacheBoxStrategyAgreement([]ExperimentPhase{
+				{Name: "iso-one", FrozenServices: []CacheBoxConfig{tc.a}},
+				{Name: "iso-two", FrozenServices: []CacheBoxConfig{tc.b}},
+			})
+			if err == nil {
+				t.Fatal("expected a disagreement")
+			}
+			for _, want := range []string{tc.phrase, `"cart"`, `phase "iso-one"`, `phase "iso-two"`} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error = %q, want it to contain %q", err, want)
+				}
+			}
+		})
+	}
+}
+
+// A user-authored cache-box rule attached to an experiment's phases keys with
+// its own key_strategy and no key headers (it compiles with the served
+// phase's context, ruleconv), so it must agree with the frozen-service config
+// of its service: the same resolved strategy and no key_headers. A rule whose
+// service no phase freezes, and a rule that is not a cache-box rule, are not
+// constrained.
+func TestValidateCacheBoxStrategyAgreement_UserCacheBoxRules(t *testing.T) {
+	frozen := func(svc, strat string, headers ...string) []ExperimentPhase {
+		return []ExperimentPhase{{Name: "iso", FrozenServices: []CacheBoxConfig{{Service: svc, Mode: "replay", KeyStrategy: strat, KeyHeaders: headers}}}}
+	}
+	cbRule := func(name, svc, strat string) *Rule {
+		return &Rule{ID: "id-" + name, Name: name, Service: svc, Action: RuleAction{Type: "cachebox",
+			CacheBox: &CacheBoxRuleConfig{Mode: "passthrough", KeyStrategy: strat}}}
+	}
+	tests := []struct {
+		name    string
+		phases  []ExperimentPhase
+		rules   []*Rule
+		wantErr string
+	}{
+		{"same strategy agrees", frozen("cart", "exact"), []*Rule{cbRule("r1", "cart", "exact")}, ""},
+		{"the default resolves before comparison", frozen("cart", ""), []*Rule{cbRule("r1", "cart", "canonical_v2")}, ""},
+		{"strategy mismatch", frozen("cart", "canonical_v2"), []*Rule{cbRule("r1", "cart", "exact")},
+			`cachebox rule "r1" (id-r1) for service "cart" keys with "exact", but phase "iso" freezes "cart" keying with "canonical_v2"`},
+		{"key headers on the frozen config", frozen("cart", "exact", "X-Tenant"), []*Rule{cbRule("r1", "cart", "exact")},
+			`cachebox rule "r1" (id-r1) for service "cart" keys with no key_headers, but phase "iso" freezes "cart" keying with key_headers [x-tenant]`},
+		{"a service no phase freezes is not constrained", frozen("cart", "canonical_v2"), []*Rule{cbRule("r1", "checkout", "exact")}, ""},
+		{"a fault rule is not constrained", frozen("cart", "canonical_v2"),
+			[]*Rule{{ID: "f1", Name: "f1", Service: "cart", Action: RuleAction{Type: "fault_spec", FaultSpecID: "spec-1"}}}, ""},
+		{"no rules", frozen("cart", "exact"), nil, ""},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateCacheBoxStrategyAgreement(tc.phases, tc.rules...)
+			switch {
+			case tc.wantErr == "" && err != nil:
+				t.Fatalf("unexpected error: %v", err)
+			case tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)):
+				t.Fatalf("error = %v, want it to contain %q", err, tc.wantErr)
 			}
 		})
 	}

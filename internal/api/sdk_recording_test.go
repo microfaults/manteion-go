@@ -12,6 +12,7 @@ import (
 	atroposdk "git.ucsc.edu/microfaults/atropos-go"
 
 	"manteion-go/internal/db"
+	"manteion-go/internal/desired"
 	"manteion-go/internal/id"
 	"manteion-go/internal/model"
 	"manteion-go/internal/store"
@@ -38,13 +39,15 @@ func TestPoll_RulesCarryPhaseContext(t *testing.T) {
 	}
 	defer db.Close(database)
 
-	rules := store.NewRuleRepo(database)
 	exp := store.NewExperimentRepo(database)
+	faults := store.NewFaultRepo(database)
+	// In-memory generations do here: the test asserts rule content, not generations.
+	gens := desired.NewGenerations(desired.NewMemoryStore(), desired.NewBroker())
 	s := &Server{
-		rules: rules, rulever: rules,
-		faults:      store.NewFaultRepo(database),
-		experiments: exp,
-		logger:      discardLogger(),
+		generations: gens,
+		materializer: &desired.Materializer{Generations: gens, Rules: store.NewRuleRepo(database, nil),
+			FaultConfigs: store.NewFaultConfigRepo(database), CacheBox: exp, Specs: faults},
+		logger: discardLogger(),
 	}
 
 	poll := func(service string) atroposdk.RuleSync {
@@ -62,11 +65,12 @@ func TestPoll_RulesCarryPhaseContext(t *testing.T) {
 		return sync
 	}
 
-	// Build an experiment with a baseline that will record `svc` (frozen in the
-	// experiment's isolation phase) using `strat`, then set the baseline running.
+	// Build a running experiment with a baseline that will record `svc` (frozen
+	// in the experiment's isolation phase) using `strat`, then set the baseline
+	// running.
 	buildRecording := func(name, svc, strat string) (expID, basePhaseID string) {
 		t.Helper()
-		e := &model.Experiment{ID: id.New("exp"), Name: name + id.New("n"), Status: "planned", CreatedAt: time.Now()}
+		e := &model.Experiment{ID: id.New("exp"), Name: name + id.New("n"), Status: "running", CreatedAt: time.Now()}
 		if err := exp.Create(ctx, e); err != nil {
 			t.Fatalf("create exp: %v", err)
 		}

@@ -1,5 +1,39 @@
 components:
   schemas:
+    CacheIngestEnvelope:
+      properties:
+        batch_seq:
+          description: 1-based, monotonic within one epoch
+          example: 1
+          type: integer
+        entries:
+          items:
+            $ref: '#/components/schemas/atropos.CacheBoxWireEntry'
+          type: array
+          uniqueItems: false
+        epoch:
+          description: the instance's start time, unix nanoseconds; absent = 0 (old
+            clients)
+          example: 1793836800000000000
+          type: integer
+        experiment_id:
+          type: string
+        instance:
+          example: cartservice-7d9f-abcde
+          type: string
+        phase_id:
+          type: string
+        service:
+          example: cartservice
+          type: string
+      type: object
+    CacheIngestResult:
+      properties:
+        accepted:
+          type: integer
+        duplicate:
+          type: boolean
+      type: object
     api.ErrorResponse:
       properties:
         error:
@@ -10,11 +44,40 @@ components:
       properties:
         at:
           type: string
-        disabled_rule_ids:
+        cancelled_fault_config_ids:
+          description: 'CancelledFaultConfigIDs is every active fault config for the
+            service the
+
+            call cancelled, oldest first.'
           items:
             type: string
           type: array
           uniqueItems: false
+        disabled_rule_ids:
+          description: DisabledRuleIDs is every rule the call disabled, priority order.
+          items:
+            type: string
+          type: array
+          uniqueItems: false
+      type: object
+    api.Page:
+      properties:
+        limit:
+          type: integer
+        offset:
+          type: integer
+        total:
+          type: integer
+      type: object
+    api.PageEnvelope-model_PolicyDecision:
+      properties:
+        data:
+          items:
+            $ref: '#/components/schemas/model.PolicyDecision'
+          type: array
+          uniqueItems: false
+        page:
+          $ref: '#/components/schemas/api.Page'
       type: object
     api.SDKInstanceDetail:
       properties:
@@ -29,10 +92,55 @@ components:
           uniqueItems: false
         address:
           type: string
+        applied_generation:
+          description: 'AppliedGeneration is the generation the last stored status
+            report was
+
+            applied at, written with its replay-set state from the same report: it
+
+            says which generation that state belongs to (the convergence barrier
+
+            counts a frozen service''s replay set only when it is at the target).'
+          type: integer
+        capabilities:
+          description: 'Capabilities lists the fault categories the host executes
+
+            (inline|network|resource|cachebox). Absent = all (the wire contract).'
+          items:
+            type: string
+          type: array
+          uniqueItems: false
+        host:
+          description: "Host names the instrument host that registered (\"in-process\"\
+            \ | \"sidecar\");\nstored as host_kind \u2014 \"host\" already means fault\
+            \ placement elsewhere."
+          type: string
         id:
           type: string
         last_poll_at:
           type: string
+        observed_at:
+          type: string
+        observed_errors:
+          items:
+            type: string
+          type: array
+          uniqueItems: false
+        observed_etag:
+          type: string
+        observed_generation:
+          description: 'Observed state (desired-state protocol v1): what the instance
+            last told
+
+            us it holds. ObservedGeneration comes from the poll''s version param and
+
+            the status report; the rest only from POST /api/v1/sdk/status.'
+          type: integer
+        observed_unsupported:
+          items:
+            $ref: '#/components/schemas/model.UnsupportedRule'
+          type: array
+          uniqueItems: false
         poll_interval_ms:
           description: SDK's configured poll cadence
           type: integer
@@ -48,6 +156,11 @@ components:
           type: array
           uniqueItems: false
         registered_at:
+          type: string
+        replay_set_id:
+          type: string
+        replay_set_state:
+          description: fetching|committed|failed
           type: string
         routes:
           description: "Routes is the HTTP route inventory the service published at\n\
@@ -66,8 +179,377 @@ components:
         version:
           type: string
       type: object
+    atropos.CacheBoxContext:
+      properties:
+        experiment_id:
+          type: string
+        key_headers:
+          items:
+            type: string
+          type: array
+          uniqueItems: false
+        key_strategy:
+          type: string
+        miss_status:
+          type: integer
+        phase_id:
+          type: string
+        strategy_version:
+          type: integer
+      type: object
+    atropos.CacheBoxWireEntry:
+      properties:
+        body:
+          items:
+            type: integer
+          type: array
+          uniqueItems: false
+        header:
+          additionalProperties:
+            items:
+              type: string
+            type: array
+          type: object
+        key:
+          type: string
+        key_strategy:
+          type: string
+        observed_latency_us:
+          type: integer
+        recorded_at:
+          type: string
+        request_meta:
+          $ref: '#/components/schemas/cachebox.RequestMeta'
+        response_body_sha256:
+          type: string
+        status_code:
+          type: integer
+        strategy_version:
+          type: integer
+      type: object
+    atropos.CompiledCacheBox:
+      properties:
+        context:
+          $ref: '#/components/schemas/atropos.CacheBoxContext'
+        key_strategy:
+          description: '"exact" | "exact_with_host" | "exact_with_body"'
+          type: string
+        mode:
+          description: '"passthrough" | "replay" | "replay_with_delay"'
+          type: string
+      type: object
+    atropos.CompiledComposition:
+      properties:
+        duration_ms:
+          type: integer
+        execution_mode:
+          type: string
+        members:
+          items:
+            $ref: '#/components/schemas/atropos.CompiledCompositionMember'
+          type: array
+          uniqueItems: false
+        name:
+          type: string
+        ramp_down_ms:
+          type: integer
+        ramp_up_ms:
+          type: integer
+      type: object
+    atropos.CompiledCompositionMember:
+      properties:
+        composition:
+          $ref: '#/components/schemas/atropos.CompiledComposition'
+        direction:
+          type: string
+        fault:
+          $ref: '#/components/schemas/atropos.CompiledFault'
+      type: object
+    atropos.CompiledFault:
+      properties:
+        category:
+          description: '"inline" (default), "network", "resource"'
+          type: string
+        duration_ms:
+          type: integer
+        fault_type:
+          description: fault type within category
+          type: string
+        id:
+          description: slot identity (service+category:type); unused on compiled rules
+          type: string
+        network:
+          $ref: '#/components/schemas/atropos.NetworkEnvelope'
+        params:
+          items:
+            type: integer
+          type: array
+          uniqueItems: false
+        ramp_down_ms:
+          type: integer
+        ramp_up_ms:
+          type: integer
+      type: object
+    atropos.CompiledRule:
+      properties:
+        cachebox:
+          $ref: '#/components/schemas/atropos.CompiledCacheBox'
+        composition:
+          $ref: '#/components/schemas/atropos.CompiledComposition'
+        fault:
+          $ref: '#/components/schemas/atropos.CompiledFault'
+        injection_point:
+          type: string
+        labels:
+          additionalProperties:
+            type: string
+          type: object
+        mode:
+          type: string
+        name:
+          type: string
+        priority:
+          type: integer
+        start_policy:
+          type: string
+      type: object
+    atropos.DelayRequest:
+      properties:
+        context:
+          $ref: '#/components/schemas/atropos.CacheBoxContext'
+        mu:
+          type: number
+        seed:
+          type: integer
+        sigma:
+          type: number
+      type: object
+    atropos.FaultRequest:
+      properties:
+        category:
+          description: '"inline" (default), "network", "resource"'
+          type: string
+        duration_ms:
+          type: integer
+        fault_type:
+          description: fault type within category
+          type: string
+        id:
+          description: slot identity (service+category:type); unused on compiled rules
+          type: string
+        network:
+          $ref: '#/components/schemas/atropos.NetworkEnvelope'
+        params:
+          items:
+            type: integer
+          type: array
+          uniqueItems: false
+        ramp_down_ms:
+          type: integer
+        ramp_up_ms:
+          type: integer
+      type: object
+    atropos.NetworkEnvelope:
+      properties:
+        direction:
+          description: "Direction selects which half of a proxied connection to apply\
+            \ the\ntoxic to: \"upstream\" (client \u2192 server, request bytes) or\
+            \ \"downstream\"\n(server \u2192 client, response bytes). It defaults\
+            \ to \"upstream\" with\nHost==\"proxy\" and to \"downstream\" with Host==\"\
+            inline\"."
+          type: string
+        host:
+          description: "Host selects where the toxic runs.\n  \"proxy\"  \u2192 TCP\
+            \ proxy (requires a NetworkResolver; the in-process default)\n  \"inline\"\
+            \ \u2192 armed policy on the atroposd sidecar's proxied upstream calls\n\
+            The in-process host has no proxied connection to shape: it skips a rule\n\
+            with Host==\"inline\" (reported as unsupported) and rejects a single\n\
+            /admin/fault slot with 400. An empty Host means \"inline\" on a host that\n\
+            owns the proxied connections (the sidecar) and \"proxy\" in-process."
+          type: string
+        scope:
+          description: 'Scope is the fraction of connections (proxy) or requests (inline)
+
+            to which the toxic applies. Zero means 1.0 (all).'
+          type: number
+        target:
+          description: 'Target is the logical name of the upstream service. Required
+            for both
+
+            hosts. With Host=="proxy" a NetworkResolver turns it into a
+
+            (listen, upstream) address pair; with Host=="inline" it is the
+
+            upstream''s host or host:port, matched against the outbound request''s
+
+            host (a target without a port matches any port).'
+          type: string
+      type: object
+    atropos.RegisterResponse:
+      properties:
+        active_faults:
+          items:
+            $ref: '#/components/schemas/atropos.FaultRequest'
+          type: array
+          uniqueItems: false
+        etag:
+          description: 'Etag is the ETag of this materialized document: a hash of
+            its content
+
+            alone, never the generation (that travels in Version and in the
+
+            X-Atropos-Generation header), so an unchanged document keeps its ETag
+
+            while the generation moves. The instance treats it as opaque and sends
+
+            it back as `If-None-Match`.'
+          type: string
+        freeze_cfg:
+          $ref: '#/components/schemas/atropos.DelayRequest'
+        replay_set:
+          $ref: '#/components/schemas/atropos.ReplaySetRef'
+          description: 'ReplaySet is the replay set desired on this instance: absent
+            means no replay
+
+            set is desired, so the instance clears one it holds. Present, it names
+            the
+
+            set to pull: ExperimentID and PhaseID are the (experiment, phase) pair
+            it
+
+            is installed under (the cache-box serves it only to the rule whose context
+
+            matches that pair), ID is `sha256:<hex>` of the artifact bytes fetched
+            from
+
+            URL, and SHA256 is the W5 digest over its entries.'
+        rules:
+          items:
+            $ref: '#/components/schemas/atropos.CompiledRule'
+          type: array
+          uniqueItems: false
+        status:
+          type: string
+        version:
+          description: the generation, kept under the old name
+          type: integer
+      type: object
+    atropos.ReplaySetRef:
+      properties:
+        count:
+          type: integer
+        experiment_id:
+          type: string
+        id:
+          type: string
+        key_strategy:
+          type: string
+        phase_id:
+          type: string
+        sha256:
+          description: W5 digest over entries (cachebox.SetChecksum)
+          type: string
+        size_bytes:
+          type: integer
+        url:
+          description: relative to the manteion base URL
+          type: string
+      type: object
+    atropos.ReplaySetStatus:
+      properties:
+        id:
+          type: string
+        state:
+          description: fetching | committed | failed
+          type: string
+      type: object
+    atropos.RuleSync:
+      properties:
+        active_faults:
+          items:
+            $ref: '#/components/schemas/atropos.FaultRequest'
+          type: array
+          uniqueItems: false
+        etag:
+          description: 'Etag is the ETag of this materialized document: a hash of
+            its content
+
+            alone, never the generation (that travels in Version and in the
+
+            X-Atropos-Generation header), so an unchanged document keeps its ETag
+
+            while the generation moves. The instance treats it as opaque and sends
+
+            it back as `If-None-Match`.'
+          type: string
+        freeze_cfg:
+          $ref: '#/components/schemas/atropos.DelayRequest'
+        replay_set:
+          $ref: '#/components/schemas/atropos.ReplaySetRef'
+          description: 'ReplaySet is the replay set desired on this instance: absent
+            means no replay
+
+            set is desired, so the instance clears one it holds. Present, it names
+            the
+
+            set to pull: ExperimentID and PhaseID are the (experiment, phase) pair
+            it
+
+            is installed under (the cache-box serves it only to the rule whose context
+
+            matches that pair), ID is `sha256:<hex>` of the artifact bytes fetched
+            from
+
+            URL, and SHA256 is the W5 digest over its entries.'
+        rules:
+          items:
+            $ref: '#/components/schemas/atropos.CompiledRule'
+          type: array
+          uniqueItems: false
+        version:
+          description: the generation, kept under the old name
+          type: integer
+      type: object
+    atropos.StatusReport:
+      properties:
+        applied_generation:
+          type: integer
+        errors:
+          items:
+            type: string
+          type: array
+          uniqueItems: false
+        etag:
+          type: string
+        instance_id:
+          type: string
+        replay_set:
+          $ref: '#/components/schemas/atropos.ReplaySetStatus'
+        service:
+          type: string
+        unsupported:
+          items:
+            $ref: '#/components/schemas/atropos.UnsupportedRule'
+          type: array
+          uniqueItems: false
+      type: object
+    atropos.UnsupportedRule:
+      properties:
+        category:
+          type: string
+        rule:
+          type: string
+      type: object
+    cachebox.RequestMeta:
+      properties:
+        host:
+          type: string
+        method:
+          type: string
+        path:
+          type: string
+      type: object
     model.CacheBoxRuleConfig:
-      description: when type=cachebox
       properties:
         key_strategy:
           description: '"exact" | "exact_with_host" | "exact_with_body"'
@@ -77,7 +559,6 @@ components:
           type: string
       type: object
     model.Direction:
-      description: '"upstream", "downstream", "" (non-network)'
       enum:
       - upstream
       - downstream
@@ -88,7 +569,6 @@ components:
       - DirectionDownstream
       - DirectionNone
     model.ExecutionMode:
-      description: '"parallel" or "sequential"'
       enum:
       - parallel
       - sequential
@@ -104,6 +584,7 @@ components:
           type: integer
         execution_mode:
           $ref: '#/components/schemas/model.ExecutionMode'
+          description: '"parallel" or "sequential"'
         id:
           type: string
         members:
@@ -124,6 +605,7 @@ components:
           type: string
         direction:
           $ref: '#/components/schemas/model.Direction'
+          description: '"upstream", "downstream", "" (non-network)'
         fault_spec_id:
           type: string
       type: object
@@ -181,6 +663,74 @@ components:
         target:
           type: string
       type: object
+    model.OPAPolicy:
+      properties:
+        cooldown_s:
+          type: integer
+        created_at:
+          type: string
+        enabled:
+          type: boolean
+        id:
+          type: string
+        inputs:
+          items:
+            $ref: '#/components/schemas/model.PolicyInput'
+          type: array
+          uniqueItems: false
+        interval_s:
+          type: integer
+        name:
+          type: string
+        rego:
+          type: string
+        scope:
+          $ref: '#/components/schemas/model.PolicyScope'
+        updated_at:
+          type: string
+      type: object
+    model.PolicyDecision:
+      properties:
+        applied:
+          type: boolean
+        error:
+          type: string
+        evaluated_at:
+          type: string
+        id:
+          type: string
+        input_digest:
+          type: string
+        mutations:
+          description: '[]opaharness.MutationResult {op, service, name, outcome, error?,
+            rule_id?}; a dry run (applied=false) lists one outcome "dry_run" entry
+            per in-scope would-be mutation'
+          items:
+            type: integer
+          type: array
+          uniqueItems: false
+        policy_id:
+          type: string
+      type: object
+    model.PolicyInput:
+      properties:
+        kind:
+          type: string
+        name:
+          type: string
+        query:
+          type: string
+        source:
+          type: string
+      type: object
+    model.PolicyScope:
+      properties:
+        services:
+          items:
+            type: string
+          type: array
+          uniqueItems: false
+      type: object
     model.Rule:
       properties:
         action:
@@ -188,11 +738,12 @@ components:
         created_at:
           type: string
         enabled:
-          description: "Enabled gates serving on every channel (poll predicate AND\
-            \ phase-start\npush). Deliberately zero-value FALSE: a create that omits\
-            \ it yields a\ndisabled rule, which is what makes the create\u2192attach\u2192\
-            enable experiment\nflow ordering-safe. Do not add default-true anywhere\
-            \ in the create path."
+          description: "Enabled gates serving: only an enabled rule is served, through\
+            \ the\ndesired-state document its service's instances poll (a phase-attached\n\
+            one while its phase runs). Deliberately zero-value FALSE: a create that\n\
+            omits it yields a disabled rule, which is what makes the\ncreate\u2192\
+            attach\u2192enable experiment flow ordering-safe. Do not add\ndefault-true\
+            \ anywhere in the create path."
           type: boolean
         id:
           type: string
@@ -217,6 +768,7 @@ components:
       properties:
         cachebox:
           $ref: '#/components/schemas/model.CacheBoxRuleConfig'
+          description: when type=cachebox
         fault_composition_id:
           description: when type=fault_composition
           type: string
@@ -231,14 +783,64 @@ components:
       properties:
         address:
           type: string
+        applied_generation:
+          description: 'AppliedGeneration is the generation the last stored status
+            report was
+
+            applied at, written with its replay-set state from the same report: it
+
+            says which generation that state belongs to (the convergence barrier
+
+            counts a frozen service''s replay set only when it is at the target).'
+          type: integer
+        capabilities:
+          description: 'Capabilities lists the fault categories the host executes
+
+            (inline|network|resource|cachebox). Absent = all (the wire contract).'
+          items:
+            type: string
+          type: array
+          uniqueItems: false
+        host:
+          description: "Host names the instrument host that registered (\"in-process\"\
+            \ | \"sidecar\");\nstored as host_kind \u2014 \"host\" already means fault\
+            \ placement elsewhere."
+          type: string
         id:
           type: string
         last_poll_at:
           type: string
+        observed_at:
+          type: string
+        observed_errors:
+          items:
+            type: string
+          type: array
+          uniqueItems: false
+        observed_etag:
+          type: string
+        observed_generation:
+          description: 'Observed state (desired-state protocol v1): what the instance
+            last told
+
+            us it holds. ObservedGeneration comes from the poll''s version param and
+
+            the status report; the rest only from POST /api/v1/sdk/status.'
+          type: integer
+        observed_unsupported:
+          items:
+            $ref: '#/components/schemas/model.UnsupportedRule'
+          type: array
+          uniqueItems: false
         poll_interval_ms:
           description: SDK's configured poll cadence
           type: integer
         registered_at:
+          type: string
+        replay_set_id:
+          type: string
+        replay_set_state:
+          description: fetching|committed|failed
           type: string
         routes:
           description: "Routes is the HTTP route inventory the service published at\n\
@@ -271,6 +873,77 @@ components:
         path:
           type: string
       type: object
+    model.UnsupportedRule:
+      properties:
+        category:
+          type: string
+        rule:
+          type: string
+      type: object
+    opaharness.Evaluation:
+      properties:
+        applied:
+          type: boolean
+        changed:
+          type: boolean
+        decision_error:
+          description: DecisionError is set when recording the decision failed.
+          type: string
+        error:
+          type: string
+        evaluated_at:
+          type: string
+        input_digest:
+          type: string
+        inputs:
+          additionalProperties: {}
+          type: object
+        mutations:
+          items:
+            $ref: '#/components/schemas/opaharness.Mutation'
+          type: array
+          uniqueItems: false
+        policy_id:
+          type: string
+        results:
+          items:
+            $ref: '#/components/schemas/opaharness.MutationResult'
+          type: array
+          uniqueItems: false
+      type: object
+    opaharness.Mutation:
+      properties:
+        enabled:
+          type: boolean
+        name:
+          type: string
+        op:
+          type: string
+        params:
+          items:
+            type: integer
+          type: array
+          uniqueItems: false
+        rule:
+          $ref: '#/components/schemas/model.Rule'
+        service:
+          type: string
+      type: object
+    opaharness.MutationResult:
+      properties:
+        error:
+          type: string
+        name:
+          type: string
+        op:
+          type: string
+        outcome:
+          type: string
+        rule_id:
+          type: string
+        service:
+          type: string
+      type: object
 info:
   description: 'Central coordination controller for the atropos ecosystem.
 
@@ -279,6 +952,121 @@ info:
   version: '1.0'
 openapi: 3.1.0
 paths:
+  /cache/artifacts/{id}:
+    get:
+      description: "Immutable NDJSON replay set (one CacheBoxWireEntry per line) named\
+        \ by\nRuleSync.replay_set.id (\"sha256:<hex>\" of the file bytes). Supports\n\
+        HEAD (Content-Length, ETag) and Range (206); the instance fetches it in\n\u2264\
+        4 MiB ranges and commits when count and the W5 digest match."
+      parameters:
+      - description: artifact id (sha256:<hex>)
+        in: path
+        name: id
+        required: true
+        schema:
+          type: string
+      - description: bytes=a-b; answered 206, or 416 past the end
+        in: header
+        name: Range
+        schema:
+          type: string
+      - description: the artifact's ETag; a match answers 304
+        in: header
+        name: If-None-Match
+        schema:
+          type: string
+      responses:
+        '200':
+          content:
+            application/x-ndjson:
+              schema:
+                type: string
+          description: the artifact; headers ETag, Content-Length
+        '206':
+          content:
+            application/x-ndjson:
+              schema:
+                type: string
+          description: the requested byte range; headers ETag, Content-Range
+        '304':
+          description: unchanged; the artifact is immutable
+        '404':
+          content:
+            application/x-ndjson:
+              schema:
+                $ref: '#/components/schemas/api.ErrorResponse'
+          description: unknown artifact (an id that is not `sha256:` followed by 64
+            lowercase hex digits is treated as unknown)
+        '416':
+          description: range not satisfiable
+        '500':
+          content:
+            application/x-ndjson:
+              schema:
+                $ref: '#/components/schemas/api.ErrorResponse'
+          description: artifact lookup failed, or its file is unavailable
+      summary: Fetch a replay-set artifact
+      tags:
+      - cache
+  /cache/ingest:
+    post:
+      description: 'A batch of entries an SDK instance recorded for an (experiment_id,
+        phase_id)
+
+        pair, accepted only while that pair names a phase that persists its cache
+
+        and is running or draining. Deduped on (experiment, phase, instance, epoch,
+
+        batch_seq): epoch is the instance''s start time in unix nanoseconds, so a
+
+        restarted instance, starting batch_seq over at 1, never collides with its
+
+        previous process''s batches; a retried batch answers duplicate=true and
+
+        accepts nothing. A body without epoch is epoch 0.'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CacheIngestEnvelope'
+              description: the batch
+              summary: body
+        description: the batch
+        required: true
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CacheIngestResult'
+          description: entries accepted; duplicate for a retried batch
+        '400':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/api.ErrorResponse'
+          description: malformed JSON, or service, experiment_id or phase_id missing
+        '404':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/api.ErrorResponse'
+          description: phase not found
+        '409':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/api.ErrorResponse'
+          description: 'phase_not_recording: the pair names no phase recording now'
+        '500':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/api.ErrorResponse'
+          description: phase lookup or write failed
+      summary: Ingest recorded cache-box entries
+      tags:
+      - cache
   /faults/catalog:
     get:
       description: 'Lists every supported (category, fault_type) pair with its
@@ -328,11 +1116,9 @@ paths:
         content:
           application/json:
             schema:
-              oneOf:
-              - type: object
-              - $ref: '#/components/schemas/model.FaultComposition'
-                description: Composition definition
-                summary: composition
+              $ref: '#/components/schemas/model.FaultComposition'
+              description: Composition definition
+              summary: composition
         description: Composition definition
         required: true
       responses:
@@ -443,11 +1229,9 @@ paths:
         content:
           application/json:
             schema:
-              oneOf:
-              - type: object
-              - $ref: '#/components/schemas/model.FaultSpec'
-                description: Fault spec definition
-                summary: spec
+              $ref: '#/components/schemas/model.FaultSpec'
+              description: Fault spec definition
+              summary: spec
         description: Fault spec definition
         required: true
       responses:
@@ -546,11 +1330,9 @@ paths:
         content:
           application/json:
             schema:
-              oneOf:
-              - type: object
-              - $ref: '#/components/schemas/model.FaultSpec'
-                description: Updated fault spec
-                summary: spec
+              $ref: '#/components/schemas/model.FaultSpec'
+              description: Updated fault spec
+              summary: spec
         description: Updated fault spec
         required: true
       responses:
@@ -596,6 +1378,329 @@ paths:
       summary: Liveness probe
       tags:
       - health
+  /opa/policies:
+    get:
+      description: Every OPA harness policy, oldest created first; [] when there are
+        none.
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                items:
+                  $ref: '#/components/schemas/model.OPAPolicy'
+                type: array
+          description: OK
+        '500':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/api.ErrorResponse'
+          description: Internal Server Error
+      summary: List OPA policies
+      tags:
+      - autorules
+    post:
+      description: 'Persist a Rego (v1 syntax) policy. The module must declare
+
+        `package atropos` and define `mutations` (a set of rule mutations);
+
+        it is compiled at save time and rejected with 422 on parse, type or
+
+        unsafe-builtin (http.send) errors. inputs[] declare the telemetry
+
+        (prometheus | loki instant metric queries) exposed as input.inputs.<name>;
+
+        scope.services bounds which services'' rules the policy may mutate.
+
+        Policies are created disabled unless "enabled": true is explicit.
+
+        interval_s defaults to 30 and an input''s kind to "scalar".'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/model.OPAPolicy'
+              description: Policy definition
+              summary: policy
+        description: Policy definition
+        required: true
+      responses:
+        '201':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/model.OPAPolicy'
+          description: Created
+        '400':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/api.ErrorResponse'
+          description: invalid JSON
+        '409':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/api.ErrorResponse'
+          description: policy name already exists
+        '422':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/api.ErrorResponse'
+          description: 'validation error, or Rego compile error (rego: ...)'
+        '500':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/api.ErrorResponse'
+          description: Internal Server Error
+      summary: Create OPA policy
+      tags:
+      - autorules
+  /opa/policies/{id}:
+    delete:
+      description: Delete the policy; its decision log goes with it.
+      parameters:
+      - description: Policy ID
+        in: path
+        name: id
+        required: true
+        schema:
+          type: string
+      responses:
+        '204':
+          description: policy deleted
+        '404':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/api.ErrorResponse'
+          description: policy not found
+        '500':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/api.ErrorResponse'
+          description: Internal Server Error
+      summary: Delete OPA policy
+      tags:
+      - autorules
+    get:
+      description: One OPA harness policy by id.
+      parameters:
+      - description: Policy ID
+        in: path
+        name: id
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/model.OPAPolicy'
+          description: OK
+        '404':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/api.ErrorResponse'
+          description: policy not found
+        '500':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/api.ErrorResponse'
+          description: Internal Server Error
+      summary: Get OPA policy
+      tags:
+      - autorules
+    put:
+      description: 'Replace the policy with the path''s id (a body id is ignored).
+        The
+
+        body is validated and its Rego compiled exactly as on create (422 on
+
+        failure, the stored policy untouched). created_at is kept and
+
+        updated_at set; the response is the stored policy.'
+      parameters:
+      - description: Policy ID
+        in: path
+        name: id
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/model.OPAPolicy'
+              description: Policy definition
+              summary: policy
+        description: Policy definition
+        required: true
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/model.OPAPolicy'
+          description: OK
+        '400':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/api.ErrorResponse'
+          description: invalid JSON
+        '404':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/api.ErrorResponse'
+          description: policy not found
+        '409':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/api.ErrorResponse'
+          description: policy name already exists
+        '422':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/api.ErrorResponse'
+          description: 'validation error, or Rego compile error (rego: ...)'
+        '500':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/api.ErrorResponse'
+          description: Internal Server Error
+      summary: Update OPA policy
+      tags:
+      - autorules
+  /opa/policies/{id}/decisions:
+    get:
+      description: 'The policy''s decision log, newest first (evaluated_at, then id),
+        in the
+
+        standard {data, page} envelope. One decision per evaluation, dry runs
+
+        included. Each decision''s mutations is an array of opaharness.MutationResult
+
+        ({op, service, name, outcome, error?, rule_id?}): for an applied evaluation
+
+        the scope refusals (outcome "refused") followed by the mutator''s results
+
+        (created | updated | deleted | unchanged | failed); for a dry run
+
+        (applied=false) the refusals followed by one outcome "dry_run" entry per
+
+        in-scope would-be mutation. error is set when the evaluation failed.'
+      parameters:
+      - description: Policy ID
+        in: path
+        name: id
+        required: true
+        schema:
+          type: string
+      - description: Page size (default 20, max 200)
+        in: query
+        name: limit
+        schema:
+          type: integer
+      - description: Page offset (default 0)
+        in: query
+        name: offset
+        schema:
+          type: integer
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/api.PageEnvelope-model_PolicyDecision'
+          description: OK
+        '404':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/api.ErrorResponse'
+          description: policy not found
+        '500':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/api.ErrorResponse'
+          description: Internal Server Error
+      summary: List OPA policy decisions
+      tags:
+      - autorules
+  /opa/policies/{id}/evaluate:
+    post:
+      description: 'Evaluate the policy once against live telemetry, enabled or not.
+
+        Defaults to a dry run: the mutations are computed and scope-checked but
+
+        not applied, and results holds only the scope refusals. With
+
+        apply=true the in-scope mutations are applied through the rule
+
+        repository and results holds the refusals plus the mutator''s results;
+
+        an applying evaluation that changed something starts the policy''s
+
+        cooldown. Every evaluation is recorded in the decision log (see
+
+        /opa/policies/{id}/decisions). Compile, input, eval and apply failures
+
+        are reported in the Evaluation''s error with 200; a decision that could
+
+        not be recorded is reported in decision_error, also with 200 (the
+
+        results, an apply included, happened). MANTEION_POLICY_ENGINE gates only
+
+        the harness loop, not this endpoint; 503 only when the server was built
+
+        without a harness.'
+      parameters:
+      - description: Policy ID
+        in: path
+        name: id
+        required: true
+        schema:
+          type: string
+      - description: 'apply the mutations (default false: dry run)'
+        in: query
+        name: apply
+        schema:
+          type: boolean
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/opaharness.Evaluation'
+          description: OK
+        '404':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/api.ErrorResponse'
+          description: policy not found
+        '503':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/api.ErrorResponse'
+          description: opa harness unavailable (server built without one)
+      summary: Evaluate OPA policy
+      tags:
+      - autorules
   /readyz:
     get:
       description: Returns 200 once the database is reachable, 503 otherwise.
@@ -648,11 +1753,9 @@ paths:
         content:
           application/json:
             schema:
-              oneOf:
-              - type: object
-              - $ref: '#/components/schemas/model.Rule'
-                description: Rule definition
-                summary: rule
+              $ref: '#/components/schemas/model.Rule'
+              description: Rule definition
+              summary: rule
         description: Rule definition
         required: true
       responses:
@@ -743,11 +1846,9 @@ paths:
         content:
           application/json:
             schema:
-              oneOf:
-              - type: object
-              - $ref: '#/components/schemas/model.Rule'
-                description: Updated rule
-                summary: rule
+              $ref: '#/components/schemas/model.Rule'
+              description: Updated rule
+              summary: rule
         description: Updated rule
         required: true
       responses:
@@ -772,6 +1873,51 @@ paths:
       summary: Update rule
       tags:
       - rules
+  /sdk/events:
+    get:
+      description: 'Server-sent events for one service. Event type rules_changed,
+        with data
+
+        {"generation":G}, is emitted on every change of the service''s generation:
+
+        rule CRUD, fault-config fire/cancel/delete/expiry, kill switch, a capability
+
+        change on re-register, and orchestrator phase transitions (enter, pause,
+
+        drain, finish). A ": heartbeat" comment follows every 30 s. A nudge only:
+
+        the long-poll (GET /sdk/rules) is primary; an SDK polls at once on
+
+        rules_changed. The stream ends when the server shuts down.'
+      parameters:
+      - description: service name
+        in: query
+        name: service
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          content:
+            text/event-stream:
+              schema:
+                type: string
+          description: 'event stream: rules_changed events and heartbeat comments'
+        '400':
+          content:
+            text/event-stream:
+              schema:
+                $ref: '#/components/schemas/api.ErrorResponse'
+          description: service query param required
+        '500':
+          content:
+            text/event-stream:
+              schema:
+                $ref: '#/components/schemas/api.ErrorResponse'
+          description: streaming not supported
+      summary: Rule-change nudges (SSE)
+      tags:
+      - sdk
   /sdk/init:
     get:
       description: 'Returns 200 with status="ready" when manteion is ready to
@@ -791,9 +1937,13 @@ paths:
       - sdk
   /sdk/instances:
     get:
-      description: 'Returns all currently registered SDK instances. Status is computed
+      description: 'Returns all currently registered SDK instances, including host,
 
-        (alive/stale/dead) from last-poll-at.'
+        capabilities and observed state (observed_generation, observed_etag,
+
+        observed_unsupported, observed_errors, replay_set_id/state, observed_at).
+
+        Status is computed (alive/stale/dead) from last-poll-at.'
       responses:
         '200':
           content:
@@ -850,11 +2000,27 @@ paths:
       - sdk
   /sdk/instances/{id}/kill-switch:
     post:
-      description: "Disables every currently-enabled rule whose service matches the\n\
-        instance's service, through the same full rule update as\nPUT /rules/{id}\
-        \ \u2014 the rule version bumps once per rule, so polling\nSDKs converge on\
-        \ their next poll (SSE subscribers are nudged too).\nIdempotent: a repeat\
-        \ call reports an empty disabled_rule_ids."
+      description: 'Disables every currently-enabled rule whose service matches the
+
+        instance''s service, through the same full rule update as
+
+        PUT /rules/{id} (the rule version and the service generation bump
+
+        once per rule), and cancels every active fault config for the service;
+
+        when anything changed, bumps the service generation once after the last
+
+        write, so polling SDKs drop those rules and faults on their next poll (held
+
+        polls wake and SSE subscribers are nudged too). It ends no experiment
+
+        phase: a running phase''s synthesized cache-box rule, freeze_cfg and
+
+        replay_set stay in the service''s document until that phase stops.
+
+        Idempotent: a repeat call reports empty disabled_rule_ids and
+
+        cancelled_fault_config_ids and bumps nothing.'
       parameters:
       - description: Instance ID
         in: path
@@ -880,39 +2046,42 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/api.ErrorResponse'
-          description: "lookup failed, or some rules could not be disabled \u2014\
-            \ retry; rules already disabled stay disabled"
-      summary: Kill-switch an SDK instance's rules
+          description: "lookup failed, or some rules could not be disabled or fault\
+            \ configs cancelled \u2014 retry; what was already disabled or cancelled\
+            \ stays so"
+      summary: Kill-switch an SDK instance's rules and faults
       tags:
       - sdk
   /sdk/register:
     post:
-      description: 'Registers an atropos-go SDK process. The 201 response carries
-
-        status="registered" and may include the initial desired state
-
-        (rules, active_faults, freeze_cfg) so the SDK converges before
-
-        its first poll.'
+      description: "Registers an atropos-go SDK process (in-process embed or atroposd\
+        \ sidecar)\nwith its host kind and fault capabilities. The 201 response carries\n\
+        status=\"registered\" plus the instance's materialized desired state \u2014\
+        \nthe same RuleSync shape a 200 poll serves (version = generation, etag,\n\
+        rules, active_faults, freeze_cfg, replay_set), already filtered by the\nadvertised\
+        \ capabilities \u2014 so the SDK converges before its first poll.\nRegistering\
+        \ with capabilities different from the stored ones bumps the\nservice generation.\
+        \ If the desired state cannot be materialized the\nregistration still succeeds\
+        \ with no document (version 0, empty etag,\nrules and active_faults null),\
+        \ which the SDK applies as nothing."
       requestBody:
         content:
           application/json:
             schema:
-              oneOf:
-              - type: object
-              - $ref: '#/components/schemas/model.SDKInstance'
-                description: SDK instance metadata
-                summary: instance
-        description: SDK instance metadata
+              $ref: '#/components/schemas/model.SDKInstance'
+              description: SDK instance metadata (id, service, address, poll_interval_ms,
+                routes, host, capabilities)
+              summary: instance
+        description: SDK instance metadata (id, service, address, poll_interval_ms,
+          routes, host, capabilities)
         required: true
       responses:
         '201':
           content:
             application/json:
               schema:
-                additionalProperties: {}
-                type: object
-          description: registration ack with optional intent fields
+                $ref: '#/components/schemas/atropos.RegisterResponse'
+          description: Created
         '400':
           content:
             application/json:
@@ -951,18 +2120,21 @@ paths:
       - sdk
   /sdk/rules:
     get:
-      description: 'SDKs send their last-known rule version via the version query
-        param.
-
-        Returns 304 if unchanged, else 200 with the desired state the SDK
-
-        reconciles against: {"version": uint64, "rules": []CompiledRule,
-
-        "active_faults": []FaultRequest, "freeze_cfg": DelayRequest}.
-
-        Manual fault add/remove bumps the version so it rides this path.
-
-        Optional instance_id query param triggers a best-effort poll-timestamp touch.'
+      description: "Records the instance's observed generation (version) and poll\
+        \ time,\nmaterializes DesiredState(service, instance) and compares its ETag\
+        \ (the\ncontent hash alone; the generation is not part of it) with If-None-Match.\n\
+        With wait>0 (seconds, max 60) the request is held only when version is\nthe\
+        \ current generation and the ETag matches, until the service's\ngeneration\
+        \ changes, wait elapses or the server begins shutting down, then\nre-materialized.\
+        \ A matching ETag with any other version (older, zero or\nabsent, or newer\
+        \ after a database reset) is answered 304 at once with\nthe current X-Atropos-Generation\
+        \ and ETag. 200 carries the RuleSync body\n(version = generation, etag, rules,\
+        \ active_faults, freeze_cfg,\nreplay_set) with ETag and X-Atropos-Generation\
+        \ headers; 304 carries the\nsame headers and no body \u2014 the instance adopts\
+        \ X-Atropos-Generation\nwithout re-applying. An instance_id manteion does\
+        \ not know (deregistered,\npurged, or a database reset) is answered 404, on\
+        \ which the SDK registers\nagain; a poll without instance_id is served the\
+        \ unfiltered document."
       parameters:
       - description: service name
         in: query
@@ -970,14 +2142,26 @@ paths:
         required: true
         schema:
           type: string
-      - description: last known rule version (uint64); omit on first poll
+      - description: 'SDK instance ID; selects the capability filter and records observed
+          state (unknown: 404)'
+        in: query
+        name: instance_id
+        schema:
+          type: string
+      - description: generation the instance currently holds, recorded as observed_generation;
+          absent, unparseable or above 9223372036854775807 reads as 0
         in: query
         name: version
         schema:
           type: integer
-      - description: SDK instance ID for poll-timestamp tracking
+      - description: long-poll hold in seconds (0-60, default 0)
         in: query
-        name: instance_id
+        name: wait
+        schema:
+          type: integer
+      - description: ETag of the last document the instance applied or confirmed
+        in: header
+        name: If-None-Match
         schema:
           type: string
       responses:
@@ -985,24 +2169,97 @@ paths:
           content:
             application/json:
               schema:
-                additionalProperties: {}
-                type: object
-          description: '{version, rules, active_faults, freeze_cfg}'
+                $ref: '#/components/schemas/atropos.RuleSync'
+          description: desired state; headers ETag, X-Atropos-Generation
         '304':
-          description: no rule changes since requested version
+          description: unchanged; headers ETag, X-Atropos-Generation
         '400':
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/api.ErrorResponse'
           description: service query parameter required
+        '404':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/api.ErrorResponse'
+          description: 'unknown instance_id: the instance registers again'
+        '500':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/api.ErrorResponse'
+          description: desired state could not be materialized
+      summary: Poll for desired state (long-poll)
+      tags:
+      - sdk
+  /sdk/status:
+    post:
+      description: 'Sent by an SDK instance after every apply and whenever its replay-set
+
+        state changes (fetching|committed|failed). The report is a full snapshot
+
+        of what the instance holds and replaces the previous one: it stores
+
+        etag, unsupported rules and errors (empty lists clear) and the replay-set
+
+        id and state (an absent replay_set means the instance holds none and
+
+        clears them) on the instance row, together with applied_generation, the
+
+        generation the report was applied at, so the row says which generation its
+
+        replay-set state belongs to. It raises observed_generation to
+
+        applied_generation, never lowering it (the poll records the version the
+
+        instance holds and is its authoritative writer). A report applied below
+
+        the stored applied_generation is a stale snapshot (a delayed older report):
+
+        it is dropped with 200 and nothing is written. GET /sdk/instances exposes
+
+        the columns and the orchestrator''s convergence barrier reads them.'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/atropos.StatusReport'
+              description: applied-state report
+              summary: report
+        description: applied-state report
+        required: true
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                type: object
+          description: 'stale report dropped: applied_generation is below the stored
+            one; nothing written'
+        '204':
+          description: stored
+        '400':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/api.ErrorResponse'
+          description: invalid JSON, missing instance_id or service, applied_generation
+            above 9223372036854775807, or unknown replay_set.state
+        '404':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/api.ErrorResponse'
+          description: unknown instance
         '500':
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/api.ErrorResponse'
           description: Internal Server Error
-      summary: Poll for rule updates
+      summary: Report applied desired state
       tags:
       - sdk
   /status:

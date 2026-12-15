@@ -6,8 +6,10 @@
 #
 # Requirements:
 #   - swag v2 binary on PATH; install with:
-#       go install github.com/swaggo/swag/v2/cmd/swag@v2.0.0-rc5
-#     (v2.0.0 has not been released yet; rc5 is the latest pre-release.)
+#       go install github.com/swaggo/swag/v2/cmd/swag@v2.0.0-rc6
+#     (v2.0.0 has not been released yet; rc6 is the latest pre-release.)
+#     Build it with the Go toolchain this module declares (go.mod's go line) or
+#     newer: swag parses the standard library of the Go that runs it.
 #   - python3 with pyyaml for the post-processor
 #       Linux:  apt-get install python3-yaml  (or your distro's equivalent)
 #       macOS:  brew install pyyaml           (or pip install --user --break-system-packages pyyaml)
@@ -28,7 +30,7 @@ openapi:
 	swag init \
 		--v3.1 \
 		--generalInfo main.go \
-		--dir cmd/manteion,internal/api,internal/model \
+		--dir cmd/manteion,internal/api,internal/model,internal/opaharness \
 		--output docs \
 		--outputTypes yaml,json \
 		--parseDependency \

@@ -21,30 +21,39 @@ ready ──fire──▶ active ──┬── duration elapses ─▶ complet
 
 manteion does **not** push faults to instances. Instead, the SDK poll response
 (`GET /api/v1/sdk/rules`) carries an `active_faults` list, and the atropos-go SDK
-reconciles its applied faults against that list on every poll — applying new
-ones (keyed by a stable fault ID) and dropping any no longer present. Duration
+reconciles its applied faults against that list whenever a poll returns a new
+document (`200`) — applying new ones (keyed by a stable fault ID) and dropping
+any no longer present. Duration
 expiry and stale-fault reaping are handled SDK-side (server-side infinite-
 duration whitelist + fault watchdog); manteion only owns the desired state.
 
-Fire/cancel/expiry bump the rule version, so the change rides the existing
-version-based poll fast-path: an unchanged poll still gets a `304`, and the next
-`200` after a bump carries the updated `active_faults` for the SDK to reconcile.
+The poll is keyed on the document's ETag, the content hash alone (the
+generation travels in `X-Atropos-Generation` and the body's `version`), which
+the SDK sends back in `If-None-Match`: a poll naming the current document gets
+a `304`, and the first poll after a change gets a `200` carrying the updated
+`active_faults` for the SDK to reconcile. A poll with `wait` is held only when
+its `version` is the current generation and its ETag matches; a matching ETag
+with an older `version` is answered `304` at once with the current generation.
+Fire, cancel and delete bump the service's generation, which also wakes polls
+held with `wait`, so they answer at once instead of when their wait runs out.
 
-The fault config reaper (30s) only flips `active → completed` in the DB once a
-finite duration elapses; the SDK drops the fault on its next poll.
+An expired fault leaves the document as soon as its duration elapses (the
+content hash moves). The fault config reaper (30s) then flips
+`active → completed` in the DB and bumps the generation, waking the polls held
+meanwhile.
 
 ## NOTE — behavioral change to the SDK poll contract
 
 Before this feature, `GET /api/v1/sdk/rules` returned only `{version, rules}`.
-It now **always** returns `active_faults` and `freeze_cfg` on a `200`, and the
-SDK reconciles against them. Two consequences worth knowing:
+It now **always** returns `active_faults` on a `200` (and `freeze_cfg` when one
+is desired), and the SDK reconciles against them. Two consequences worth knowing:
 
-- This is also the delivery path for **experiment-driven** faults: the poll set
-  is the union of manual fault configs and the in-memory experiment intent. The
-  register response likewise now emits `active_faults` (plural) instead of the
-  legacy singular `active_fault`, which the current SDK ignored.
-- The experiment intent tracker is **in-memory**. If manteion restarts while an
-  experiment is mid-flight, the next `200` will not include that experiment's
-  in-flight faults, so the SDK will reconcile them away (the SDK watchdog would
-  reap them within its grace period regardless). Durable experiment-fault
-  delivery across restarts would require persisting intent — tracked separately.
+- The poll and the register response serve the same materialized document:
+  `active_faults` are the service's active fault configs, filtered by the
+  instance's capabilities. The register response emits `active_faults`
+  (plural) instead of the legacy singular `active_fault`, which the old SDK
+  ignored. Experiment faults once held in an in-memory intent tracker (removed
+  with the push paths) are not served.
+- `freeze_cfg` is derived from the database: the running phase that freezes
+  the service (and `replay_set` from the artifact assigned to it), so a
+  manteion restart while a service is frozen does not lose it.

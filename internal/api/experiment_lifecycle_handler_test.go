@@ -13,6 +13,7 @@ import (
 	"manteion-go/internal/atrocontrol"
 	"manteion-go/internal/atropos"
 	"manteion-go/internal/cachestore"
+	"manteion-go/internal/desired"
 	"manteion-go/internal/id"
 	"manteion-go/internal/model"
 	"manteion-go/internal/orchestrator"
@@ -35,10 +36,11 @@ func newTestOrch(t *testing.T, database *sql.DB, zeusURL string) *orchestrator.O
 		zc = zeus.NewClient(zeusURL)
 	}
 	orch := orchestrator.New(
-		store.NewExperimentRepo(database), store.NewRuleRepo(database), store.NewFaultRepo(database),
+		store.NewExperimentRepo(database), store.NewRuleRepo(database, nil), store.NewFaultRepo(database),
 		store.NewWorkloadRepo(database), store.NewWorkflowRepo(database),
 		controller, nil, zc, cachestore.New(t.TempDir()),
-		store.NewPhaseFaultEventRepo(database), logger,
+		store.NewPhaseFaultEventRepo(database), store.NewReplayArtifactRepo(database),
+		desired.NewGenerations(store.NewGenerationRepo(database), desired.NewBroker()), logger,
 	)
 	orch.WithDrainTimeout(500 * time.Millisecond)
 	orch.WithDrainPollInterval(20 * time.Millisecond)
@@ -348,7 +350,7 @@ func TestHandleStartPhase_ZeusUnreachable(t *testing.T) {
 	// 127.0.0.1:1 refuses connections immediately: a transport failure, not a
 	// zeus response.
 	s := &Server{experiments: e.exp, logger: discardLogger(), orch: newTestOrch(t, e.db, "http://127.0.0.1:1")}
-	exp := e.experiment("planned")
+	exp := e.experiment("running")
 	ph := e.phase(exp, "load", 0)
 	wf := e.workflow()
 	if err := e.exp.AttachPhaseWorkflows(e.ctx, ph.ID, []model.PhaseWorkflow{{WorkflowID: wf, VUs: 1, DurationSec: 1}}); err != nil {
@@ -363,5 +365,52 @@ func TestHandleStartPhase_ZeusUnreachable(t *testing.T) {
 	}
 	if got, err := e.exp.GetPhase(e.ctx, ph.ID); err != nil || got.Status != "failed" {
 		t.Errorf("phase status=%v err=%v, want failed (the enter sequence finalizes it)", got, err)
+	}
+}
+
+// A cache-box rule can be edited after it was attached, so starting an
+// experiment or one of its phases checks the agreement again: a rule that no
+// longer keys like its service's freeze is refused 422 validation, naming the
+// rule, and the experiment stays planned, the phase pending.
+func TestCacheBoxRuleAgreement_Start(t *testing.T) {
+	e := newEditTestEnv(t)
+	exp := e.experiment("planned")
+	base := e.phase(exp, "base", 0)
+	e.phase(exp, "iso", 1, model.CacheBoxConfig{Service: "cart", Mode: "replay", KeyStrategy: "exact", MutationPolicy: "deny"})
+	ruleID := e.cacheBoxRule("cart", "exact")
+	if err := e.exp.AttachPhaseRules(e.ctx, base.ID, []string{ruleID}); err != nil {
+		t.Fatalf("attach rules: %v", err)
+	}
+	// The rule is edited after the attach: it now keys with canonical_v2.
+	rules := store.NewRuleRepo(e.db, nil)
+	r, err := rules.Get(e.ctx, ruleID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Action.CacheBox.KeyStrategy = "canonical_v2"
+	if err := rules.Update(e.ctx, r); err != nil {
+		t.Fatalf("edit rule: %v", err)
+	}
+	wantRefusal := func(t *testing.T, w *httptest.ResponseRecorder) {
+		t.Helper()
+		msg, _ := decodeErrBody(t, w, http.StatusUnprocessableEntity, "validation")["error"].(string)
+		for _, want := range []string{ruleID, `"edit-cb-rule"`, `keys with "canonical_v2"`, `phase "iso" freezes "cart" keying with "exact"`} {
+			if !strings.Contains(msg, want) {
+				t.Errorf("error = %q, want it to contain %q", msg, want)
+			}
+		}
+	}
+
+	w := e.do(e.s.handleStartExperiment, http.MethodPost, "/api/v1/experiments/"+exp.ID+"/start", "", map[string]string{"id": exp.ID})
+	wantRefusal(t, w)
+	if got, _ := e.exp.Get(e.ctx, exp.ID); got.Status != "planned" {
+		t.Errorf("experiment = %s after the refused start, want planned", got.Status)
+	}
+
+	url, pv := phaseAction(exp.ID, base.ID, "start")
+	w = e.do(e.s.handleStartPhase, http.MethodPost, url, "", pv)
+	wantRefusal(t, w)
+	if got, _ := e.exp.GetPhase(e.ctx, base.ID); got.Status != "pending" {
+		t.Errorf("phase = %s after the refused start, want pending", got.Status)
 	}
 }

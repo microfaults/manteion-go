@@ -5,23 +5,25 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
+	"net/http"
 	"net/url"
 	"strings"
 	"time"
 
 	atroposdk "git.ucsc.edu/microfaults/atropos-go"
 
-	"manteion-go/internal/atrocontrol"
-	"manteion-go/internal/cachestore"
 	"manteion-go/internal/id"
 	"manteion-go/internal/model"
 	"manteion-go/internal/zeus"
 )
 
 // StartPhase claims a phase (pending → running for a fresh start, paused →
-// running for a resume) and runs the enter sequence: cache preload (fresh
-// non-baseline only) → freeze frozen_services → push phase rules →
-// materialize workflows into zeus → start attacks → spawn the poller.
+// running for a resume) and runs the enter sequence: replay-set artifacts for
+// the frozen services (built on a fresh start, re-read on a resume) → one
+// generation bump per service → wait for the fleet to converge on it →
+// materialize workflows into zeus → start runs and attacks → spawn the
+// poller.
 //
 // Deliberately permissive about ordering: the scheduler always starts phases
 // in position order, but an operator may start any pending phase directly
@@ -43,7 +45,18 @@ func (o *Orchestrator) StartPhase(ctx context.Context, phaseID string) error {
 			fmt.Sprintf("orchestrator: phase %q not startable from status %q", phaseID, p.Status))
 	}
 
-	claimed, err := o.experiments.TransitionPhase(ctx, phaseID, "running", p.Status)
+	// A fresh start is refused while a user-authored cache-box rule of the
+	// experiment does not key like its service's freeze (MANT-4(d)); the phase
+	// stays pending. A resume re-enters what its fresh start already checked.
+	if fresh {
+		if err := o.checkCacheBoxRuleAgreement(ctx, p.ExperimentID); err != nil {
+			return err
+		}
+	}
+
+	claim, claimed, err := o.claimRunning(phaseID, func() (bool, error) {
+		return o.experiments.TransitionPhase(ctx, phaseID, "running", p.Status)
+	})
 	if err != nil {
 		return fmt.Errorf("orchestrator: claim phase: %w", err)
 	}
@@ -53,7 +66,7 @@ func (o *Orchestrator) StartPhase(ctx context.Context, phaseID string) error {
 			fmt.Sprintf("orchestrator: phase %q is no longer %s", phaseID, p.Status))
 	}
 
-	return o.enterPhase(ctx, p, fresh)
+	return o.enterClaimed(ctx, p, fresh, claim)
 }
 
 // phaseStatus re-reads a phase's status after a lost CAS race, "" when the
@@ -66,11 +79,24 @@ func (o *Orchestrator) phaseStatus(ctx context.Context, phaseID string) string {
 	return p.Status
 }
 
-// PausePhase suspends a running phase: the poller and zeus attacks stop, but
-// rules and cache-box freezes stay applied so a resume continues the same
-// experimental condition. Resume via StartPhase.
+// PausePhase suspends a running phase: the poller, zeus attacks and k6 runs
+// stop. A paused phase is not running, so its rules, its cache-box role (an
+// isolation phase's replay rule, a baseline's record rule) and a frozen
+// service's freeze_cfg and replay_set all leave the desired state of every
+// service it touches and stop applying on those instances' next poll; pause
+// bumps each service's generation so held long-polls take that poll now. Pause
+// thaws. Resume via StartPhase, whose enter serves the phase again, bumps the
+// same services and waits for the fleet like a fresh start (a frozen service's
+// instances pull the phase's replay set again).
 func (o *Orchestrator) PausePhase(ctx context.Context, phaseID string) error {
-	paused, err := o.experiments.TransitionPhase(ctx, phaseID, "paused", "running")
+	// The pause ends the claim of an entry still waiting for its fleet: from
+	// here on that entry leaves the phase alone (claims.go). The poller is
+	// cancelled and the drivers to stop are read inside the pause's critical
+	// section, so a resume that lands while the pause is still stopping them
+	// keeps its own load and poller.
+	paused, pws, err := o.endClaimSnapshot(ctx, phaseID, 0, func() (bool, error) {
+		return o.experiments.TransitionPhase(ctx, phaseID, "paused", "running")
+	})
 	if err != nil {
 		return fmt.Errorf("orchestrator: pause phase: %w", err)
 	}
@@ -84,12 +110,18 @@ func (o *Orchestrator) PausePhase(ctx context.Context, phaseID string) error {
 			fmt.Sprintf("orchestrator: phase %q is not running", phaseID))
 	}
 
-	o.cancelPoller(phaseID)
-	o.stopPhaseAttacks(ctx, phaseID)
+	o.stopZeusAttacks(ctx, phaseID, pws, nil, slog.LevelWarn)
 	// k6 runs aren't resumable; pause kills them and resume re-launches
 	// (StartPhase fresh=false re-runs startPhaseRuns), matching attacks.
-	if pws, err := o.experiments.ListPhaseWorkflows(ctx, phaseID); err == nil {
-		o.stopPhaseRuns(ctx, pws)
+	o.stopPhaseRuns(ctx, phaseID, pws, nil)
+	// The phase left 'running' at the CAS above, so its rules and cache-box
+	// role are already out of the materialized documents; the bump wakes the
+	// held long-polls to fetch them. After the load stops, as in endPhase (M1).
+	if p, err := o.experiments.GetPhase(ctx, phaseID); err != nil {
+		o.logger.Warn("orchestrator: pause: load phase for the generation bump failed",
+			"phase_id", phaseID, "error", err)
+	} else {
+		_, _ = o.bumpDesired(ctx, p) // a failed bump is logged per service; the pause stands
 	}
 	o.logger.Info("orchestrator: phase paused", "phase_id", phaseID)
 	return nil
@@ -121,88 +153,114 @@ func (o *Orchestrator) StopPhase(ctx context.Context, phaseID, finalStatus strin
 	return nil
 }
 
-// enterPhase runs the phase enter sequence after the running claim. Data
-// errors (broken rules, unloadable workflows, zero startable attacks) fail
-// the phase via failPhase, recording the error as the phase's failure
-// reason; fanout errors against an empty/struggling SDK fleet are warnings,
-// matching the legacy FSM.
+// enterPhase runs the phase enter sequence for a phase that is already
+// running, under a claim of its own (claimPhase) instead of StartPhase's CAS.
 func (o *Orchestrator) enterPhase(ctx context.Context, p *model.ExperimentPhase, fresh bool) error {
-	fail := func(err error) error {
-		o.logger.Error("orchestrator: phase enter failed",
-			"phase_id", p.ID, "error", err)
-		o.failPhase(ctx, p.ID, failureReason(err), "running")
-		return err
-	}
+	return o.enterClaimed(ctx, p, fresh, o.claimPhase(p.ID))
+}
+
+// enterClaimed runs the phase enter sequence under claim, the claim the
+// running CAS gave this entry. Data errors (broken rules, unloadable
+// workflows, zero startable attacks) and a fleet that does not converge fail
+// the phase via failEntry, recording the error as the phase's failure reason —
+// except a resume whose fleet does not converge, which leaves the phase paused
+// (leavePaused). Once its claim has ended (a pause, a stop, or a newer entry
+// took the phase), the entry leaves the phase alone, stopping only the load it
+// had already started when it found out (abandonLoad).
+func (o *Orchestrator) enterClaimed(ctx context.Context, p *model.ExperimentPhase, fresh bool, claim claimToken) error {
+	fail := func(err error) error { return o.failEntry(ctx, p, claim, err) }
 
 	exp, err := o.experiments.Get(ctx, p.ExperimentID)
 	if err != nil {
 		return fail(fmt.Errorf("orchestrator: load experiment: %w", err))
 	}
 
-	// A cache-box phase becoming active changes the rule set SDKs synthesize on
-	// poll: a baseline (persist_cache) adds record rules, an isolation phase
-	// (frozen_services) adds replay rules. Bump the rule version so SDKs re-poll
-	// and pick them up (the phase is already 'running' here). Cleared on finish.
-	//
-	// This fires on EVERY enter of a cache-box phase, not just a fresh start (M5):
-	// on resume (fresh=false) the paused phase had dropped out of the synthesized
-	// set, and an unrelated rule edit may have bumped the version past what a
-	// frozen SDK last saw. Without a bump here that SDK 304s forever — the frozen
-	// service never receives its replay rule and runs live (no synthetic delay,
-	// live downstream calls, zero counters) for the rest of the phase.
-	if p.PersistCache || len(p.FrozenServices) > 0 {
-		if err := o.rules.BumpVersion(ctx); err != nil {
-			o.logger.Warn("orchestrator: bump version for cache-box phase start failed",
-				"phase_id", p.ID, "error", err)
+	// Replay sets (INV-4): a fresh frozen phase builds one immutable artifact
+	// per frozen service from the baseline recording and assigns it; a resume
+	// re-reads the assignment. Both refusals (no baseline, zero entries,
+	// degraded recording) keep the preload-gate wording.
+	var artifacts map[string]string
+	if len(p.FrozenServices) > 0 {
+		if fresh {
+			artifacts, err = o.buildReplayArtifacts(ctx, p)
+		} else {
+			artifacts, err = o.assignedArtifacts(ctx, p)
 		}
-	}
-
-	// Cache preload is a HARD GATE on a fresh start of a frozen phase (INV-4):
-	// load may only begin against a replay set that every live instance has
-	// verify-committed (byte-exact count + checksum). A missing baseline, a
-	// zero-entry frozen service, or any instance failing/mismatching aborts the
-	// phase here — before freeze and before any load. A resume continues with
-	// whatever the boxes already hold.
-	if fresh && len(p.FrozenServices) > 0 {
-		if err := o.preloadCacheEntries(ctx, p); err != nil {
+		if err != nil {
 			return fail(fmt.Errorf("orchestrator: preload gate: %w", err))
 		}
 	}
 
-	// Freeze is idempotent (intent-tracked), so re-freezing on resume re-asserts
-	// desired state. For a frozen service an un-asserted freeze is a leak
-	// (INV-4), so freeze-fanout failure is phase-fatal.
-	if err := o.freezeServices(ctx, p); err != nil {
-		return fail(fmt.Errorf("orchestrator: freeze gate: %w", err))
+	// Inputs are written (phase running, rules attached, artifacts assigned,
+	// freeze config derived from the phase). Bump every service once and wait
+	// for the fleet to observe it (contract §4) — this replaces freeze, rule
+	// push and preload; a timeout fails the phase naming the laggards. A bump
+	// that fails is a convergence failure, never "nothing to wait for". Every
+	// enter bumps, a resume included (M5): a paused phase had dropped out of
+	// the document, so its frozen services were serving live.
+	targets, err := o.bumpDesired(ctx, p)
+	if err == nil {
+		err = o.waitConverged(ctx, targets, artifacts, o.convergeTimeout,
+			func(ctx context.Context) error { return o.entryHolds(ctx, p.ID, claim) })
 	}
-	if fresh {
-		o.recordFreezeEvents(ctx, p)
+	if errors.Is(err, errLeftRunning) {
+		return o.leftRunning(ctx, p) // a pause, a stop or a newer entry took the phase
+	}
+	if err != nil {
+		err = fmt.Errorf("orchestrator: converge gate: %w", err)
+		if !fresh {
+			return o.leavePaused(ctx, p, claim, err)
+		}
+		return fail(err)
 	}
 
-	if err := o.pushPhaseRules(ctx, p); err != nil {
-		return fail(fmt.Errorf("orchestrator: push phase rules: %w", err))
+	// The wait can be long: a pause, a stop or a newer entry that took the
+	// phase meanwhile owns it now, and no load may start under an ended claim
+	// or for a phase that left 'running'.
+	if err := o.entryHolds(ctx, p.ID, claim); err != nil {
+		if errors.Is(err, errLeftRunning) {
+			return o.leftRunning(ctx, p)
+		}
+		return fail(fmt.Errorf("orchestrator: reload phase after the converge gate: %w", err))
 	}
-	if fresh {
-		o.recordRuleEvents(ctx, p)
-	}
+	o.logger.Info("orchestrator: fleet converged on phase entry",
+		"phase_id", p.ID, "services", len(targets), "frozen", len(artifacts), "fresh", fresh)
 
-	if err := o.materializePhaseWorkflows(ctx, p.ID); err != nil {
+	// The audit trail is recorded by whichever entry starts the load, unless
+	// an earlier entry of this phase already recorded it: a resume that
+	// superseded a fresh entry before its load records it in that entry's
+	// place, a resume after a started phase records nothing new.
+	o.recordAuditTrail(ctx, p, claim)
+
+	claimEnded, err := o.materializePhaseWorkflows(ctx, p.ID, claim)
+	if err != nil {
 		return fail(fmt.Errorf("orchestrator: materialize workflows: %w", err))
+	}
+	if claimEnded {
+		return o.abandonLoad(ctx, p, driverStart{}, driverStart{})
 	}
 
 	// A phase workflow drives load two ways, both scoped to (experiment, phase):
 	// the k6 workflow RUN executes the DSL v2 DAG (the primary, workflow-shaped
 	// driver), and a flat vegeta ATTACK against target_url runs additively for
 	// targeted precision load. Start runs first so the DAG is generating traffic
-	// before the additive attacks pile on.
-	runs, err := o.startPhaseRuns(ctx, exp, p)
+	// before the additive attacks pile on. Each handle is recorded only while
+	// the claim holds (writeClaimed); once a write finds it ended, the entry
+	// starts nothing further and stops what it started.
+	runs, err := o.startPhaseRuns(ctx, exp, p, claim)
 	if err != nil {
 		return fail(err)
 	}
+	if runs.claimEnded {
+		return o.abandonLoad(ctx, p, runs, driverStart{})
+	}
 
-	atks, err := o.startPhaseAttacks(ctx, exp, p)
+	atks, err := o.startPhaseAttacks(ctx, exp, p, claim)
 	if err != nil {
 		return fail(err)
+	}
+	if atks.claimEnded {
+		return o.abandonLoad(ctx, p, runs, atks)
 	}
 
 	// Fail only if drivers were configured but NONE of either kind started --
@@ -225,7 +283,14 @@ func (o *Orchestrator) enterPhase(ctx context.Context, p *model.ExperimentPhase,
 	}
 
 	if started > 0 {
-		o.spawnPoller(p.ID, maxDur)
+		// The zeus calls above take time too, and a pause or a stop can end the
+		// claim during them, after the post-gate check: its teardown may have
+		// read the phase's drivers before this entry recorded them. The poller
+		// is recorded only while the claim still holds, checked in the same step
+		// (spawnPollerClaimed); otherwise the entry stops what it started.
+		if !o.spawnPollerClaimed(p.ID, claim, maxDur) {
+			return o.abandonLoad(ctx, p, runs, atks)
+		}
 		o.logger.Info("orchestrator: phase started",
 			"phase_id", p.ID, "runs", runs.started, "attacks", atks.started, "fresh", fresh)
 		return nil
@@ -244,6 +309,117 @@ func (o *Orchestrator) enterPhase(ctx context.Context, p *model.ExperimentPhase,
 			"phase_id", p.ID)
 	}
 	return nil
+}
+
+// errLeftRunning is an entry finding that its phase is no longer its own: its
+// claim ended (a pause, a stop, a newer entry) or the phase left running.
+var errLeftRunning = errors.New("the phase left running while its fleet converged")
+
+// entryHolds reports whether the entry holding claim still owns phaseID: nil
+// while the phase is running and the claim is the phase's current one,
+// errLeftRunning once either stopped being true, and a read error as is. The
+// status is read first and the claim checked second: every transition out of
+// running ends the claim, so a claim still current after the read means no
+// pause, stop or newer entry took the phase before the read returned. In the
+// other order a pause and a resume landing inside the read's round trip would
+// leave the status running and pass both checks.
+func (o *Orchestrator) entryHolds(ctx context.Context, phaseID string, claim claimToken) error {
+	cur, err := o.experiments.GetPhase(ctx, phaseID)
+	if err != nil {
+		return err
+	}
+	if cur.Status != "running" || !o.holdsClaim(phaseID, claim) {
+		return errLeftRunning
+	}
+	return nil
+}
+
+// leftRunning is an entry's refusal once its phase is no longer its own: an
+// invalid-state error naming the status the phase is in now. Whoever took the
+// phase owns it; the entry starts no load and changes nothing.
+func (o *Orchestrator) leftRunning(ctx context.Context, p *model.ExperimentPhase) error {
+	status := o.phaseStatus(ctx, p.ID)
+	o.logger.Warn("orchestrator: phase left running during the converge gate; no load started",
+		"phase_id", p.ID, "status", status)
+	return invalidState("phase", p.ID, status, "running",
+		fmt.Sprintf("orchestrator: phase %q left running while its fleet converged (now %s); no load started", p.ID, status))
+}
+
+// abandonLoad ends an entry whose claim ended while it started load: a pause
+// or a stop took the phase after the post-gate check, and its teardown may
+// have read the phase's drivers before this entry recorded them. The entry
+// stops the runs and attacks it started, if any (the claim can end before the
+// first one: while it materializes workflows, or at its first handle write),
+// by the handles zeus knows them by, on a context its caller cannot cancel,
+// and refuses with the status the phase is in now, like leftRunning. It
+// recorded no poller (spawnPollerClaimed).
+func (o *Orchestrator) abandonLoad(ctx context.Context, p *model.ExperimentPhase, runs, atks driverStart) error {
+	ctx = context.WithoutCancel(ctx)
+	for _, runID := range runs.handles {
+		if err := o.zeusClient.StopRun(ctx, runID); err != nil {
+			o.logger.Warn("orchestrator: stop the run of an abandoned entry failed",
+				"phase_id", p.ID, "run_id", runID, "error", err)
+		}
+	}
+	for _, attackID := range atks.handles {
+		if err := o.zeusClient.StopAttack(ctx, attackID); err != nil {
+			o.logger.Warn("orchestrator: stop the attack of an abandoned entry failed",
+				"phase_id", p.ID, "attack_id", attackID, "error", err)
+		}
+	}
+	status := o.phaseStatus(ctx, p.ID)
+	o.logger.Warn("orchestrator: phase left running while its entry started load; it stopped the load it had started, if any",
+		"phase_id", p.ID, "status", status, "runs", len(runs.handles), "attacks", len(atks.handles))
+	return invalidState("phase", p.ID, status, "running",
+		fmt.Sprintf("orchestrator: phase %q left running while its entry started load (now %s); it stopped the load it had started, if any", p.ID, status))
+}
+
+// failEntry fails the phase an entry holds, recording err as the reason, and
+// returns err. The converge gate can hold the caller for
+// MANTEION_CONVERGE_TIMEOUT, and a caller that goes away meanwhile (an
+// operator's client hanging up) must leave the phase failed with its reason,
+// not wedged 'running' with no load driver and no poller, so the failure is
+// finalized on a context the caller cannot cancel. An entry whose claim has
+// ended changes nothing: the phase belongs to whoever took it.
+func (o *Orchestrator) failEntry(ctx context.Context, p *model.ExperimentPhase, claim claimToken, err error) error {
+	if !o.holdsClaim(p.ID, claim) {
+		o.logger.Warn("orchestrator: phase enter failed after its claim ended; phase left to its owner",
+			"phase_id", p.ID, "error", err)
+		return err
+	}
+	o.logger.Error("orchestrator: phase enter failed",
+		"phase_id", p.ID, "error", err)
+	o.endPhaseClaimed(context.WithoutCancel(ctx), p.ID, "failed", failureReason(err), claim, "running")
+	return err
+}
+
+// leavePaused ends a resume whose fleet did not converge: the phase goes back
+// to paused, and the resume returns cause. Nothing is lost by waiting — load
+// has not started (the converge gate runs before any driver) — so a timed-out
+// resume does not fail the phase; the operator can resume again. The CAS back
+// to paused takes the phase's rules and freeze out of the documents its resume
+// claim had put them back in, so its services are bumped again, after it. It
+// runs on a context the caller cannot cancel, as failEntry does, and only
+// while claim is still the phase's current one.
+func (o *Orchestrator) leavePaused(ctx context.Context, p *model.ExperimentPhase, claim claimToken, cause error) error {
+	ctx = context.WithoutCancel(ctx)
+	repaused, err := o.endClaim(p.ID, claim, func() (bool, error) {
+		return o.experiments.TransitionPhase(ctx, p.ID, "paused", "running")
+	})
+	switch {
+	case err != nil:
+		o.logger.Error("orchestrator: return an unconverged resume to paused failed",
+			"phase_id", p.ID, "error", err)
+	case repaused:
+		o.logger.Warn("orchestrator: resume did not converge; phase left paused",
+			"phase_id", p.ID, "error", cause)
+		_, _ = o.bumpDesired(ctx, p) // a failed bump is logged per service
+	default:
+		// The claim ended, or the phase moved on: whoever took it owns it now.
+		o.logger.Warn("orchestrator: resume did not converge after its claim ended; phase left to its owner",
+			"phase_id", p.ID, "error", cause)
+	}
+	return cause
 }
 
 // failureReason renders an enter-sequence error as the phase's failure
@@ -273,30 +449,42 @@ func (o *Orchestrator) failPhase(ctx context.Context, phaseID, reason string, fr
 	return o.endPhase(ctx, phaseID, "failed", reason, from...)
 }
 
-// endPhase is the single race-safe terminal path for a phase. It
+// endPhase is endPhaseClaimed for a caller that holds no claim: an operator,
+// the poller, recovery, the scheduler. Its transition ends any entry's claim.
+func (o *Orchestrator) endPhase(ctx context.Context, phaseID, status, reason string, from ...string) bool {
+	return o.endPhaseClaimed(ctx, phaseID, status, reason, 0, from...)
+}
+
+// endPhaseClaimed is the single race-safe terminal path for a phase. It
 // atomically transitions phaseID to `status` only if the phase's current
-// status is one of `from` (for "failed", together with reason); ONLY the
-// caller that wins that transition runs the side effects: tear down the
-// poller, clear injected rules, thaw frozen services, stop zeus attacks,
-// harvest once for "completed", recompute the experiment rollup, and re-walk
-// the scheduler. Losers are a no-op, which is what makes auto-complete, the
-// poller, StopPhase, and cancellation safe to race. Returns whether this
-// call performed the transition.
+// status is one of `from` (for "failed", together with reason); the transition
+// ends any entry's claim on the phase (claims.go). Just before
+// that CAS it stops the poller and the zeus load and pulls the fidelity
+// snapshots of a completed frozen phase — idempotent or read-only steps that
+// must happen while the phase still holds its status. ONLY the caller that
+// wins the transition runs the side effects that must happen once: record the
+// verdict, sweep the load again (the poller and every driver the rows name at
+// the CAS, which an entry may have recorded after the first teardown), bump
+// the phase's services off its desired state (their rules and
+// freeze leave every document) and wait non-fatally for the fleet, harvest
+// once for "completed", recompute the experiment rollup, and re-walk the
+// scheduler. A phase outside `from` is left untouched, and a loser changes
+// nothing, which is what makes auto-complete, the poller, StopPhase, and
+// cancellation safe to race. Returns whether this call performed the
+// transition.
 //
 // Callers on a context that the poller teardown is about to cancel (i.e. the
 // poller itself) must pass context.Background().
-func (o *Orchestrator) endPhase(ctx context.Context, phaseID, status, reason string, from ...string) bool {
-	// Snapshot phase + workflows (frozen services, attack IDs) before the flip.
-	p, err := o.experiments.GetPhase(ctx, phaseID)
-	if err != nil {
-		o.logger.Error("orchestrator: finish phase: get phase failed",
-			"phase_id", phaseID, "error", err)
-		return false
-	}
-	pws, err := o.experiments.ListPhaseWorkflows(ctx, phaseID)
-	if err != nil {
-		o.logger.Error("orchestrator: finish phase: list workflows failed",
-			"phase_id", phaseID, "error", err)
+//
+// A non-zero claim is an entry ending its own phase (failEntry): nothing
+// happens unless the claim is still the phase's current one, checked before
+// any side effect and again, under the phase's transition lock, at the CAS.
+func (o *Orchestrator) endPhaseClaimed(ctx context.Context, phaseID, status, reason string, claim claimToken, from ...string) bool {
+	// Snapshot phase + workflows (frozen services, driver handles) before the
+	// flip, under the phase's transition lock, and cancel the poller there: it
+	// would read the stopped load as a natural end and race this finish.
+	p, pws, ok := o.snapshotForEnd(ctx, phaseID, claim, from)
+	if !ok {
 		return false
 	}
 
@@ -306,7 +494,9 @@ func (o *Orchestrator) endPhase(ctx context.Context, phaseID, status, reason str
 	// winner-only discipline holds across BOTH hops. A failed/cancelled/skipped
 	// recording phase skips the barrier (it never drains).
 	if status == "completed" && p.PersistCache {
-		won, err := o.experiments.TransitionPhase(ctx, phaseID, "draining", from...)
+		won, dpws, err := o.endClaimSnapshot(ctx, phaseID, claim, func() (bool, error) {
+			return o.experiments.TransitionPhase(ctx, phaseID, "draining", from...)
+		})
 		if err != nil {
 			o.logger.Error("orchestrator: finish phase: transition to draining failed",
 				"phase_id", phaseID, "error", err)
@@ -315,65 +505,88 @@ func (o *Orchestrator) endPhase(ctx context.Context, phaseID, status, reason str
 		if !won {
 			return false // lost the race / not in an allowed source state
 		}
+		if dpws != nil {
+			pws = dpws // the drain stops what the rows name at its CAS
+		}
 		o.runDrainBarrier(ctx, p, pws)
 		from = []string{"draining"} // now complete from draining
+		claim = 0                   // the draining CAS ended the claim; the drain winner completes
 	}
 
-	var transitioned bool
-	if status == "failed" {
-		transitioned, err = o.experiments.FailPhase(ctx, phaseID, reason, from...)
-	} else {
-		transitioned, err = o.experiments.TransitionPhase(ctx, phaseID, status, from...)
+	// Before the terminal transition, while the phase still holds its status —
+	// an isolation phase still 'running', so its frozen services' documents
+	// still carry the replay set — stop the poller and the load, then pull the
+	// fidelity snapshots the verdict reads. M1: on an operator StopPhase of a
+	// still-firing phase, tail traffic must not reach the service once its
+	// instances drop the phase's rules, replay rule and replay set, or that
+	// traffic is harvested as frozen data (silent, plausible numbers); the
+	// poller goes first, or it would read the stopped load as a natural end and
+	// race this finish. INV-6: the verdict reads the instances while they still
+	// serve the phase, the ordering the contract rules (verdict before the
+	// thaw); from the CAS on the phase is out of its frozen services'
+	// documents, and an instance whose held poll re-materializes in that window
+	// (its wait elapsing) applies a document without the replay rule and the
+	// replay set. (At the atropos pin, dropping the set leaves the pair's
+	// preload state and counters in place; the ordering does not rely on it.)
+	// All of this is idempotent or read-only — the recording-phase drain
+	// barrier already stopped the load — so a caller that then loses the CAS
+	// has changed nothing; only the winner records the verdict.
+	stoppedAttacks := o.stopZeusAttacks(ctx, phaseID, pws, nil, slog.LevelWarn)
+	stoppedRuns := o.stopPhaseRuns(ctx, phaseID, pws, nil)
+	var pull *fidelityPull
+	if status == "completed" && len(p.FrozenServices) > 0 {
+		pull = o.pullFidelity(ctx, p)
 	}
+
+	transitioned, final, err := o.endClaimSnapshot(ctx, phaseID, claim, func() (bool, error) {
+		if status == "failed" {
+			return o.experiments.FailPhase(ctx, phaseID, reason, from...)
+		}
+		return o.experiments.TransitionPhase(ctx, phaseID, status, from...)
+	})
 	if err != nil {
 		o.logger.Error("orchestrator: finish phase: transition failed",
 			"phase_id", phaseID, "status", status, "error", err)
 		return false
 	}
 	if !transitioned {
-		return false // lost the race / not in an allowed source state
+		return false // lost the race
 	}
 
-	o.cancelPoller(phaseID)
-
-	// M1: stop load BEFORE clearing rules and thawing the frozen service. On an
-	// operator StopPhase of a still-firing phase, tail traffic must not hit the
-	// service after it is un-frozen / its replay rule is cleared, or that traffic
-	// is harvested as frozen data (silent, plausible numbers). Both stops are
-	// idempotent — the recording-phase drain barrier already called them; this is
-	// the non-draining operator-stop path, which reaches teardown directly.
-	o.stopZeusAttacks(ctx, pws)
-	o.stopPhaseRuns(ctx, pws)
-
-	// A finished cache-box phase drops out of the synthesized rule set — bump
-	// the rule version so SDKs re-poll and stop recording/replaying. For a
-	// recording (persist_cache) phase this rule-set removal is what the SDK's
-	// drain tracker keys off (MANT-2): the phase is terminal here, so the poll
-	// no longer synthesizes its cache-box rule.
-	if p.PersistCache || len(p.FrozenServices) > 0 {
-		if err := o.rules.BumpVersion(ctx); err != nil {
-			o.logger.Warn("orchestrator: bump version for cache-box phase stop failed",
-				"phase_id", phaseID, "error", err)
-		}
+	// The post-terminal sweep. An entry still holding its claim may have
+	// recorded a driver or its poller after the snapshot above, while this
+	// call stopped the load and pulled the fidelity snapshots; the CAS ended
+	// that claim, and the rows read in its critical section (final) name
+	// every driver recorded before it — the poller was cancelled there too. A
+	// driver the stop above confirmed stopped is skipped; every other one is
+	// stopped, a new handle or not: a handle is recorded before zeus accepts
+	// its driver (an attack's id), so the stop above can have reached zeus
+	// before the driver existed, which zeus answers 404 (logged at Debug here).
+	if final != nil {
+		o.stopZeusAttacks(ctx, phaseID, final, stoppedAttacks, slog.LevelDebug)
+		o.stopPhaseRuns(ctx, phaseID, final, stoppedRuns)
+		pws = final
 	}
 
-	for _, svc := range o.phaseServices(ctx, p) {
-		if _, err := o.controller.PushRules(ctx, svc, nil); err != nil {
-			o.logger.Warn("orchestrator: clear rules failed on finish",
-				"phase_id", phaseID, "service", svc, "error", err)
-		}
-	}
-
-	// Fidelity verdict BEFORE thaw (INV-6): pull each frozen instance's W6
-	// snapshot while its counters are intact, compute + persist the verdict, and
-	// carry the per-service replay aggregates (hits/misses/age) into harvest —
-	// the same snapshots the verdict trusted, not the SDK's store counters.
+	// The verdict (INV-6), from the snapshots pulled above; harvest carries the
+	// per-service replay aggregates (hits/misses/age) it trusted, not the SDK's
+	// store counters.
 	var fidelity map[string]replayFidelity
-	if status == "completed" && len(p.FrozenServices) > 0 {
-		fidelity = o.collectFidelityVerdict(ctx, p)
+	if pull != nil {
+		fidelity = o.recordVerdict(ctx, p, pull)
 	}
 
-	o.thawServices(ctx, p)
+	// The phase is terminal: its rules are no longer served, its cache-box rule
+	// no longer synthesized, and a frozen service's freeze_cfg and replay_set
+	// have left its document. Bump each service once — this bump is the rule
+	// clear and the thaw — and wait, bounded and non-fatally, for the fleet to
+	// observe it. A completed recording (persist_cache) phase already lost its
+	// record rule at running → draining, where the drain barrier bumped — that
+	// removal is what the SDK's drain tracker keys off (MANT-2); for a
+	// recording phase that failed or was skipped without draining, this bump is
+	// the removal signal.
+	targets, _ := o.bumpDesired(ctx, p) // a failed bump is logged per service
+	o.awaitConvergedNonFatal(ctx, p, targets, "exit")
 
 	if o.faultEvents != nil {
 		if err := o.faultEvents.EndOpenForPhase(ctx, phaseID, time.Now()); err != nil {
@@ -397,12 +610,17 @@ func (o *Orchestrator) endPhase(ctx context.Context, phaseID, status, reason str
 
 // driverStart is what starting one kind of load driver for a phase yielded:
 // how many workflow rows configured it, how many actually started, the
-// longest configured duration, and one operator-readable line per driver
-// that did not start — the phase's failure reason when none did.
+// longest configured duration, the handles zeus knows the started ones by,
+// and one operator-readable line per driver that did not start — the phase's
+// failure reason when none did. claimEnded reports that a handle write found
+// the entry's claim ended: the start stopped there, so handles lists every
+// driver it started, including one whose handle it did not record.
 type driverStart struct {
 	started, configured int
 	maxDur              time.Duration
+	handles             []string
 	failures            []string
+	claimEnded          bool
 }
 
 // driverStartFailure words one load driver (kind "run" or "attack") that did
@@ -426,68 +644,29 @@ func driverStartFailure(kind, driverID, workflowID string, err error) string {
 // Enter-sequence pieces
 // =========================================================================
 
-// pushPhaseRules compiles the phase's rules and pushes each to its own
-// target service. Compile/load errors are fatal (bad experiment data);
-// fanout errors are warnings (an empty SDK fleet must not fail the phase).
-func (o *Orchestrator) pushPhaseRules(ctx context.Context, p *model.ExperimentPhase) error {
-	prs, err := o.experiments.ListPhaseRules(ctx, p.ID)
-	if err != nil {
-		return fmt.Errorf("list phase rules: %w", err)
-	}
-	if len(prs) == 0 {
-		return nil
-	}
-
-	// Group rule IDs by their target service, preserving position order.
-	byService := make(map[string][]string)
-	var services []string
-	for _, pr := range prs {
-		r, err := o.rules.Get(ctx, pr.RuleID)
-		if err != nil {
-			return fmt.Errorf("load rule %q: %w", pr.RuleID, err)
-		}
-		// Push is a projection of the poll predicate (ForService: enabled AND
-		// attached-to-running — the phase is already 'running' here), never a
-		// second opinion. Pushing a disabled attached rule fired it for up to
-		// one poll interval until the reconciler wiped it (ghost activation).
-		if !r.Enabled {
-			continue
-		}
-		if _, ok := byService[r.Service]; !ok {
-			services = append(services, r.Service)
-		}
-		byService[r.Service] = append(byService[r.Service], r.ID)
-	}
-
-	for _, svc := range services {
-		compiled, err := o.loadCompiledRules(ctx, byService[svc])
-		if err != nil {
-			return err
-		}
-		if _, err := o.controller.PushRules(ctx, svc, compiled); err != nil {
-			o.logger.Warn("orchestrator: push rules failed",
-				"phase_id", p.ID, "service", svc, "error", err)
-		}
-	}
-	return nil
-}
-
 // materializePhaseWorkflows pushes every workflow definition attached to the
 // phase into zeus: best-effort delete of any stale copy under the same id
 // (covers renames, where overwrite-by-name would miss), then register with
 // overwrite. Zeus's in-memory store is a cache of manteion's workflows table.
-func (o *Orchestrator) materializePhaseWorkflows(ctx context.Context, phaseID string) error {
+// Before each workflow's zeus calls it checks that the entry still holds
+// claim, and reports claimEnded (touching zeus no further) once it does not,
+// like the handle writes: a superseded entry must not delete or re-register a
+// workflow the newer entry may be starting runs on.
+func (o *Orchestrator) materializePhaseWorkflows(ctx context.Context, phaseID string, claim claimToken) (claimEnded bool, err error) {
 	if o.zeusClient == nil {
-		return nil
+		return false, nil
 	}
 	pws, err := o.experiments.ListPhaseWorkflows(ctx, phaseID)
 	if err != nil {
-		return fmt.Errorf("list phase workflows: %w", err)
+		return false, fmt.Errorf("list phase workflows: %w", err)
 	}
 	for _, pw := range pws {
 		wf, err := o.workflows.Get(ctx, pw.WorkflowID)
 		if err != nil {
-			return fmt.Errorf("load workflow %q: %w", pw.WorkflowID, err)
+			return false, fmt.Errorf("load workflow %q: %w", pw.WorkflowID, err)
+		}
+		if !o.holdsClaim(phaseID, claim) {
+			return true, nil
 		}
 		if err := o.zeusClient.DeleteWorkflow(ctx, wf.ID); err != nil {
 			o.logger.Warn("orchestrator: stale zeus workflow delete failed; proceeding",
@@ -499,13 +678,13 @@ func (o *Orchestrator) materializePhaseWorkflows(ctx context.Context, phaseID st
 		// StartRun(wf.ID) miss. The DSL is otherwise opaque to manteion.
 		doc, err := withDocID(wf.DSL, wf.ID)
 		if err != nil {
-			return fmt.Errorf("stamp workflow id %q: %w", wf.ID, err)
+			return false, fmt.Errorf("stamp workflow id %q: %w", wf.ID, err)
 		}
 		if err := o.zeusClient.RegisterWorkflow(ctx, doc); err != nil {
-			return zeusError(fmt.Sprintf("register workflow %q in zeus", wf.ID), err)
+			return false, zeusError(fmt.Sprintf("register workflow %q in zeus", wf.ID), err)
 		}
 	}
-	return nil
+	return false, nil
 }
 
 // withDocID sets the top-level "id" field of a JSON DSL document to id,
@@ -531,8 +710,10 @@ func withDocID(doc json.RawMessage, id string) (json.RawMessage, error) {
 // recovery can always find the handle; when zeus answers with a different
 // id, the row is overwritten with zeus's (recovery must query the id zeus
 // knows). Each attack that does not start is recorded on the returned
-// driverStart's failures.
-func (o *Orchestrator) startPhaseAttacks(ctx context.Context, exp *model.Experiment, p *model.ExperimentPhase) (driverStart, error) {
+// driverStart's failures. Both writes are made only while claim holds
+// (writeClaimed); the first that finds it ended stops the start there, with
+// claimEnded set.
+func (o *Orchestrator) startPhaseAttacks(ctx context.Context, exp *model.Experiment, p *model.ExperimentPhase, claim claimToken) (driverStart, error) {
 	var ds driverStart
 	if o.zeusClient == nil {
 		return ds, nil
@@ -551,7 +732,14 @@ func (o *Orchestrator) startPhaseAttacks(ctx context.Context, exp *model.Experim
 		ds.configured++
 
 		attackID := id.New("atk")
-		if err := o.experiments.UpdatePhaseWorkflowZeusAttack(ctx, p.ID, pw.WorkflowID, attackID); err != nil {
+		recorded, err := o.writeClaimed(p.ID, claim, func() error {
+			return o.experiments.UpdatePhaseWorkflowZeusAttack(ctx, p.ID, pw.WorkflowID, attackID)
+		})
+		if !recorded {
+			ds.claimEnded = true // nothing started for this row
+			return ds, nil
+		}
+		if err != nil {
 			o.logger.Error("orchestrator: persist attack id failed",
 				"phase_id", p.ID, "workflow_id", pw.WorkflowID, "error", err)
 			ds.failures = append(ds.failures, driverStartFailure("attack", attackID, pw.WorkflowID,
@@ -587,18 +775,29 @@ func (o *Orchestrator) startPhaseAttacks(ctx context.Context, exp *model.Experim
 			ds.failures = append(ds.failures, driverStartFailure("attack", attackID, pw.WorkflowID, err))
 			continue
 		}
+		handle := attackID
 		if zeusID != "" && zeusID != attackID {
+			handle = zeusID
+		}
+		ds.started++
+		ds.handles = append(ds.handles, handle)
+		if d := time.Duration(pw.DurationSec) * time.Second; d > ds.maxDur {
+			ds.maxDur = d
+		}
+		if handle != attackID {
 			o.logger.Warn("orchestrator: zeus returned different attack id; using zeus id",
 				"phase_id", p.ID, "client_id", attackID, "zeus_id", zeusID)
-			if err := o.experiments.UpdatePhaseWorkflowZeusAttack(ctx, p.ID, pw.WorkflowID, zeusID); err != nil {
+			recorded, err := o.writeClaimed(p.ID, claim, func() error {
+				return o.experiments.UpdatePhaseWorkflowZeusAttack(ctx, p.ID, pw.WorkflowID, zeusID)
+			})
+			if !recorded {
+				ds.claimEnded = true // the attack runs; its handle is in ds.handles
+				return ds, nil
+			}
+			if err != nil {
 				o.logger.Error("orchestrator: persist zeus attack id failed",
 					"phase_id", p.ID, "workflow_id", pw.WorkflowID, "error", err)
 			}
-		}
-
-		ds.started++
-		if d := time.Duration(pw.DurationSec) * time.Second; d > ds.maxDur {
-			ds.maxDur = d
 		}
 	}
 	return ds, nil
@@ -607,17 +806,18 @@ func (o *Orchestrator) startPhaseAttacks(ctx context.Context, exp *model.Experim
 // startPhaseRuns launches one k6 workflow run per phase_workflows row,
 // executing the workflow's DSL v2 DAG. The run is scoped to the phase:
 // experiment_id + meta_trace_id=phase_id tag the traffic so records and
-// traces slice by phase. The run id is persisted BEFORE StartRun so crash
-// recovery can find the handle even if the response is lost; zeus echoes the
-// id back (manteion mints it). Each run that does not start is recorded on
-// the returned driverStart's failures.
+// traces slice by phase. The run id is persisted AFTER a successful StartRun
+// (see below); zeus echoes the id back (manteion mints it). Each run that
+// does not start is recorded on the returned driverStart's failures. The
+// write is made only while claim holds (writeClaimed); the first that finds it
+// ended stops the start there, with claimEnded set.
 //
 // The workflow is already validated-and-registered in zeus by
 // materializePhaseWorkflows, so a StartRun failure here is a live-fleet
 // problem (zeus down, run rejected), logged per-row rather than fatal — the
 // phase can still be driven by additive attacks, and a fully driver-less
 // phase is handled by the caller (whose failure reason lists these).
-func (o *Orchestrator) startPhaseRuns(ctx context.Context, exp *model.Experiment, p *model.ExperimentPhase) (driverStart, error) {
+func (o *Orchestrator) startPhaseRuns(ctx context.Context, exp *model.Experiment, p *model.ExperimentPhase, claim claimToken) (driverStart, error) {
 	var ds driverStart
 	if o.zeusClient == nil {
 		return ds, nil
@@ -656,16 +856,23 @@ func (o *Orchestrator) startPhaseRuns(ctx context.Context, exp *model.Experiment
 		if zeusRunID == "" {
 			zeusRunID = runID
 		}
-		if err := o.experiments.UpdatePhaseWorkflowZeusRun(ctx, p.ID, pw.WorkflowID, zeusRunID); err != nil {
+		ds.started++
+		ds.handles = append(ds.handles, zeusRunID)
+		if d := time.Duration(pw.DurationSec) * time.Second; d > ds.maxDur {
+			ds.maxDur = d
+		}
+		recorded, err := o.writeClaimed(p.ID, claim, func() error {
+			return o.experiments.UpdatePhaseWorkflowZeusRun(ctx, p.ID, pw.WorkflowID, zeusRunID)
+		})
+		if !recorded {
+			ds.claimEnded = true // the run runs; its handle is in ds.handles
+			return ds, nil
+		}
+		if err != nil {
 			o.logger.Error("orchestrator: persist run id failed",
 				"phase_id", p.ID, "workflow_id", pw.WorkflowID, "run_id", zeusRunID, "error", err)
 			// The run is live in zeus but unrecorded here; still counts as a
 			// started driver so the phase isn't mistaken for driver-less.
-		}
-
-		ds.started++
-		if d := time.Duration(pw.DurationSec) * time.Second; d > ds.maxDur {
-			ds.maxDur = d
 		}
 	}
 	return ds, nil
@@ -682,139 +889,85 @@ func runDatasetID(row, fallback string) string {
 	return fallback
 }
 
-// stopPhaseRuns best-effort stops every workflow run recorded on the phase.
-func (o *Orchestrator) stopPhaseRuns(ctx context.Context, pws []model.PhaseWorkflow) {
+// stopPhaseRuns best-effort stops every workflow run recorded on the phase,
+// except those in skip, and returns the ids it stopped. A failed stop is
+// logged with the run and phase ids (StopRun already treats an unknown or
+// finished run as stopped).
+func (o *Orchestrator) stopPhaseRuns(ctx context.Context, phaseID string, pws []model.PhaseWorkflow, skip map[string]bool) map[string]bool {
+	stopped := map[string]bool{}
 	if o.zeusClient == nil {
-		return
+		return stopped
 	}
 	for _, pw := range pws {
-		if pw.ZeusRunID == "" {
+		if pw.ZeusRunID == "" || skip[pw.ZeusRunID] || stopped[pw.ZeusRunID] {
 			continue
 		}
 		if err := o.zeusClient.StopRun(ctx, pw.ZeusRunID); err != nil {
 			o.logger.Warn("orchestrator: stop zeus run failed",
-				"attack_id", pw.ZeusRunID, "error", err)
+				"phase_id", phaseID, "run_id", pw.ZeusRunID, "error", err)
+			continue
 		}
+		stopped[pw.ZeusRunID] = true
 	}
+	return stopped
 }
 
-// stopPhaseAttacks best-effort stops every attack recorded on the phase.
-func (o *Orchestrator) stopPhaseAttacks(ctx context.Context, phaseID string) {
+// stopZeusAttacks stops each of the phase's zeus attacks, except those in
+// skip, and returns the ids zeus confirmed stopped. Best-effort: a stop error
+// is logged with the attack and phase ids, not fatal. Safe to call more than
+// once (the drain barrier stops attacks before the gate; the terminal teardown
+// calls it again). gone is the level for a 404 or 409 from zeus (an attack it
+// does not know, or one already over): Warn on a first stop, Debug on the
+// post-terminal sweep, where an attack the first stop missed is expected.
+func (o *Orchestrator) stopZeusAttacks(ctx context.Context, phaseID string, pws []model.PhaseWorkflow, skip map[string]bool, gone slog.Level) map[string]bool {
+	stopped := map[string]bool{}
 	if o.zeusClient == nil {
-		return
-	}
-	pws, err := o.experiments.ListPhaseWorkflows(ctx, phaseID)
-	if err != nil {
-		o.logger.Warn("orchestrator: stop attacks: list workflows failed",
-			"phase_id", phaseID, "error", err)
-		return
+		return stopped
 	}
 	for _, pw := range pws {
-		if pw.ZeusAttackID == "" {
+		if pw.ZeusAttackID == "" || skip[pw.ZeusAttackID] || stopped[pw.ZeusAttackID] {
 			continue
 		}
 		if err := o.zeusClient.StopAttack(ctx, pw.ZeusAttackID); err != nil {
-			o.logger.Warn("orchestrator: stop zeus attack failed",
+			level := slog.LevelWarn
+			var re *zeus.ResponseError
+			if errors.As(err, &re) && (re.Status == http.StatusNotFound || re.Status == http.StatusConflict) {
+				level = gone
+			}
+			o.logger.Log(ctx, level, "orchestrator: zeus attack stop failed",
 				"phase_id", phaseID, "attack_id", pw.ZeusAttackID, "error", err)
-		}
-	}
-}
-
-// =========================================================================
-// Cache-box freeze / thaw / preload
-// =========================================================================
-
-// freezeServices applies the phase's frozen_services cache-box config to
-// each service (the cache-box decomposition primitive). Mu/Sigma come from
-// the service's fitted synthetic-delay distribution. FreezeService persists
-// intent so a re-registering SDK inherits the freeze.
-func (o *Orchestrator) freezeServices(ctx context.Context, p *model.ExperimentPhase) error {
-	for _, fs := range p.FrozenServices {
-		result, err := o.controller.FreezeService(ctx, fs.Service, freezeDelayRequest(p, fs))
-		if err != nil {
-			return fmt.Errorf("freeze %q: %w", fs.Service, err)
-		}
-		if len(result.Failed) > 0 {
-			return fmt.Errorf("freeze %q: %d of %d instances failed to freeze",
-				fs.Service, len(result.Failed), len(result.Targeted))
-		}
-	}
-	return nil
-}
-
-// freezeDelayRequest builds the SDK freeze command for one frozen service: its
-// fitted synthetic-delay distribution plus the authoritative CacheBoxContext
-// (§W1) scoping the freeze to (experiment_id, phase_id) with the service's key
-// strategy. The context is provenance/forward-compat — replay itself is driven
-// by the poll-synthesized replay rule (MANT-4).
-func freezeDelayRequest(p *model.ExperimentPhase, fs model.CacheBoxConfig) atroposdk.DelayRequest {
-	delay := atroposdk.DelayRequest{}
-	if fs.SyntheticDelay != nil {
-		if fs.SyntheticDelay.FitMu != nil {
-			delay.Mu = *fs.SyntheticDelay.FitMu
-		}
-		if fs.SyntheticDelay.FitSigma != nil {
-			delay.Sigma = *fs.SyntheticDelay.FitSigma
-		}
-	}
-	strat := model.ResolveKeyStrategy(fs.KeyStrategy)
-	delay.Context = &atroposdk.CacheBoxContext{
-		ExperimentID:    p.ExperimentID,
-		PhaseID:         p.ID,
-		KeyStrategy:     strat,
-		StrategyVersion: model.KeyStrategyVersion(strat),
-		KeyHeaders:      fs.KeyHeaders,
-	}
-	return delay
-}
-
-// stopZeusAttacks stops each of the phase's running zeus attacks. Best-effort:
-// a stop error (e.g. an already-finished attack) is logged, not fatal. Safe to
-// call more than once (the drain barrier stops attacks before the gate; the
-// terminal teardown calls it again).
-func (o *Orchestrator) stopZeusAttacks(ctx context.Context, pws []model.PhaseWorkflow) {
-	if o.zeusClient == nil {
-		return
-	}
-	for _, pw := range pws {
-		if pw.ZeusAttackID == "" {
 			continue
 		}
-		if err := o.zeusClient.StopAttack(ctx, pw.ZeusAttackID); err != nil {
-			o.logger.Warn("orchestrator: zeus attack stop failed",
-				"attack_id", pw.ZeusAttackID, "error", err)
-		}
+		stopped[pw.ZeusAttackID] = true
 	}
+	return stopped
 }
 
-// thawServices clears the phase's frozen_services cache-box freeze. Called
-// at the phase's terminal cleanup, symmetric to freezeServices.
-func (o *Orchestrator) thawServices(ctx context.Context, p *model.ExperimentPhase) {
-	for _, fs := range p.FrozenServices {
-		if _, err := o.controller.ClearService(ctx, fs.Service); err != nil {
-			o.logger.Warn("orchestrator: clear service (thaw) failed",
-				"phase_id", p.ID, "service", fs.Service, "error", err)
-		}
-	}
-}
+// =========================================================================
+// Replay sets (the cache-box freeze's inputs)
+// =========================================================================
 
-// preloadCacheEntries installs each frozen service's baseline recording onto
-// every live SDK instance via the staged, verified §W4 protocol, and returns an
-// error (the phase-abort trigger) unless every instance verify-commits the
-// byte-exact set. The baseline is the experiment's most recently completed
-// phase that persisted its cache and froze nothing.
+// buildReplayArtifacts is the replay-set half of a fresh frozen phase's entry
+// (INV-4): for each frozen service it builds an immutable, content-addressed
+// artifact from the experiment's baseline recording (cachestore.BuildArtifact)
+// and assigns it to the (phase, service) pair, which is what the materializer
+// serves as that service's replay_set (desired.PhaseSources). It returns
+// service → artifact id: the sets the convergence barrier waits for. The
+// baseline is the experiment's most recently completed phase that persisted
+// its cache and froze nothing.
 //
-// This is a hard gate (INV-4), replacing the old warn-and-continue: a missing
-// baseline, a zero-entry frozen service, a checksum/count mismatch, or any
-// instance failure aborts the isolation phase before freeze and before load —
-// so load never runs all-miss (all-leak) against an unverified replay set.
-func (o *Orchestrator) preloadCacheEntries(ctx context.Context, p *model.ExperimentPhase) error {
+// The refusals are the former preload gate's, with its wording: no completed
+// baseline, a degraded one (unless MANTEION_ALLOW_DEGRADED_BASELINE), a frozen
+// service that recorded zero entries, or entries recorded under another key
+// strategy than the freeze replays with. Load never starts against a replay set
+// that cannot be built.
+func (o *Orchestrator) buildReplayArtifacts(ctx context.Context, p *model.ExperimentPhase) (map[string]string, error) {
 	baseline, err := o.baselinePhase(ctx, p.ExperimentID)
 	if err != nil {
-		return fmt.Errorf("resolve baseline: %w", err)
+		return nil, fmt.Errorf("resolve baseline: %w", err)
 	}
 	if baseline == nil {
-		return fmt.Errorf("no completed baseline recording for experiment %q; cannot preload frozen services", p.ExperimentID)
+		return nil, fmt.Errorf("no completed baseline recording for experiment %q; cannot preload frozen services", p.ExperimentID)
 	}
 
 	// Refuse to build a replay set from a degraded recording (INV-3): its
@@ -822,53 +975,66 @@ func (o *Orchestrator) preloadCacheEntries(ctx context.Context, p *model.Experim
 	// operator can override with MANTEION_ALLOW_DEGRADED_BASELINE.
 	drain, err := o.experiments.GetPhaseDrain(ctx, baseline.ID)
 	if err != nil {
-		return fmt.Errorf("read baseline drain result: %w", err)
+		return nil, fmt.Errorf("read baseline drain result: %w", err)
 	}
 	if drain.Degraded() && !o.allowDegradedBaseline {
-		return fmt.Errorf("baseline recording %q is degraded (%d missing instances, %d entry shortfall); "+
+		return nil, fmt.Errorf("baseline recording %q is degraded (%d missing instances, %d entry shortfall); "+
 			"refusing to preload — set MANTEION_ALLOW_DEGRADED_BASELINE=true to override",
 			baseline.ID, len(drain.MissingInstances), drain.ShortfallEntries)
 	}
 
+	out := make(map[string]string, len(p.FrozenServices))
 	for _, fs := range p.FrozenServices {
+		// The entries are read once here for the two preflights, and again by
+		// BuildArtifact, which encodes them.
 		entries, err := o.cacheStore.Read(baseline.ExperimentID, baseline.ID, fs.Service)
 		if err != nil {
-			return fmt.Errorf("read baseline entries for %q: %w", fs.Service, err)
+			return nil, fmt.Errorf("read baseline entries for %q: %w", fs.Service, err)
 		}
 		if len(entries) == 0 {
-			return fmt.Errorf("baseline recorded zero entries for frozen service %q; nothing to replay", fs.Service)
+			return nil, fmt.Errorf("baseline recorded zero entries for frozen service %q; nothing to replay", fs.Service)
 		}
-
-		strat := model.ResolveKeyStrategy(fs.KeyStrategy)
-		if err := verifyRecordedStrategy(fs.Service, entries, strat); err != nil {
-			return err
+		if err := verifyRecordedStrategy(fs.Service, entries, model.ResolveKeyStrategy(fs.KeyStrategy)); err != nil {
+			return nil, err
 		}
-		checksum := cachestore.SetChecksum(entries)
-		results, err := o.controller.PreloadService(ctx, fs.Service, atrocontrol.PreloadSpec{
-			ExperimentID:    p.ExperimentID,
-			PhaseID:         p.ID,
-			SourcePhaseID:   baseline.ID,
-			KeyStrategy:     strat,
-			StrategyVersion: model.KeyStrategyVersion(strat),
-			KeyHeaders:      fs.KeyHeaders,
-			MaxBytes:        atrocontrol.DefaultPreloadMaxBytes,
-			Entries:         entries,
-			Checksum:        checksum,
-		})
+		info, err := o.cacheStore.BuildArtifact(baseline.ExperimentID, baseline.ID, fs.Service)
 		if err != nil {
-			return fmt.Errorf("preload %q: %w", fs.Service, err)
+			return nil, fmt.Errorf("build replay set for %q: %w", fs.Service, err)
 		}
-		if err := verifyPreload(fs.Service, len(entries), checksum, results); err != nil {
-			return err
+		if err := o.artifacts.Upsert(ctx, &model.ReplayArtifact{
+			ID: info.ID, ExperimentID: p.ExperimentID, PhaseID: p.ID, Service: fs.Service,
+			EntryCount: info.Count, W5SHA256: info.W5SHA256, SizeBytes: info.SizeBytes, Path: info.Path,
+		}); err != nil {
+			return nil, fmt.Errorf("assign replay set for %q: %w", fs.Service, err)
 		}
-		o.logger.Info("orchestrator: preload verified",
-			"phase_id", p.ID, "service", fs.Service,
-			"entries", len(entries), "instances", len(results))
+		out[fs.Service] = info.ID
+		o.logger.Info("orchestrator: replay set assigned",
+			"phase_id", p.ID, "service", fs.Service, "artifact", info.ID,
+			"entries", info.Count, "baseline_phase_id", baseline.ID)
 	}
-	return nil
+	return out, nil
 }
 
-// verifyRecordedStrategy is the preload strategy preflight (MANT-5/INV-2): the
+// assignedArtifacts is the replay-set half of a resume: the artifacts the
+// phase's fresh start assigned, service → artifact id, re-read rather than
+// rebuilt, so a resumed phase replays exactly the sets it started with. A
+// frozen service with none assigned is an error.
+func (o *Orchestrator) assignedArtifacts(ctx context.Context, p *model.ExperimentPhase) (map[string]string, error) {
+	out := make(map[string]string, len(p.FrozenServices))
+	for _, fs := range p.FrozenServices {
+		a, err := o.artifacts.ForPhaseService(ctx, p.ID, fs.Service)
+		if err != nil {
+			return nil, fmt.Errorf("read the replay set assigned to %q: %w", fs.Service, err)
+		}
+		if a == nil {
+			return nil, fmt.Errorf("no replay set assigned for frozen service %q (resume before a fresh start?)", fs.Service)
+		}
+		out[fs.Service] = a.ID
+	}
+	return out, nil
+}
+
+// verifyRecordedStrategy is the replay-set strategy preflight (MANT-5/INV-2): the
 // key strategy the entries were recorded under must equal the strategy the
 // freeze context will replay with, or every key would derive differently and
 // the isolation run would be 100% miss. An entry with an empty key_strategy
@@ -879,30 +1045,6 @@ func verifyRecordedStrategy(service string, entries []atroposdk.CacheBoxWireEntr
 		if s := entries[i].KeyStrategy; s != "" && s != expected {
 			return fmt.Errorf("preload %q: key_strategy_mismatch: recorded under %q but the freeze context uses %q "+
 				"(record and replay must key identically)", service, s, expected)
-		}
-	}
-	return nil
-}
-
-// verifyPreload is the per-instance completeness gate (INV-4): every live
-// instance must have verify-committed the exact expected set. Any transport
-// failure, rejected commit, wrong count, or checksum mismatch — or no live
-// instances at all — fails the phase.
-func verifyPreload(service string, expectedCount int, expectedChecksum string, results []atrocontrol.InstancePreloadResult) error {
-	if len(results) == 0 {
-		return fmt.Errorf("preload %q: no live instances to install the replay set", service)
-	}
-	for _, r := range results {
-		switch {
-		case r.Err != nil:
-			return fmt.Errorf("preload %q instance %s: %w", service, r.InstanceID, r.Err)
-		case !r.Committed:
-			return fmt.Errorf("preload %q instance %s: commit rejected (loaded=%d checksum=%s, want %d/%s)",
-				service, r.InstanceID, r.Loaded, r.Checksum, expectedCount, expectedChecksum)
-		case r.Loaded != expectedCount:
-			return fmt.Errorf("preload %q instance %s: loaded %d entries, want %d", service, r.InstanceID, r.Loaded, expectedCount)
-		case r.Checksum != expectedChecksum:
-			return fmt.Errorf("preload %q instance %s: checksum %s, want %s", service, r.InstanceID, r.Checksum, expectedChecksum)
 		}
 	}
 	return nil
@@ -937,10 +1079,15 @@ func (o *Orchestrator) baselinePhase(ctx context.Context, experimentID string) (
 	return best, nil
 }
 
+// =========================================================================
+// Desired-state services and bumps
+// =========================================================================
+
 // phaseServices returns the de-duplicated union of the phase's frozen
 // services and its rules' target services — every service the phase may
-// have touched, for rule-clearing at teardown.
-func (o *Orchestrator) phaseServices(ctx context.Context, p *model.ExperimentPhase) []string {
+// have touched. An error means some rule could not be read: the services
+// returned are then incomplete, every one that could be resolved.
+func (o *Orchestrator) phaseServices(ctx context.Context, p *model.ExperimentPhase) ([]string, error) {
 	seen := make(map[string]struct{})
 	var svcs []string
 	add := func(s string) {
@@ -957,54 +1104,136 @@ func (o *Orchestrator) phaseServices(ctx context.Context, p *model.ExperimentPha
 	}
 	prs, err := o.experiments.ListPhaseRules(ctx, p.ID)
 	if err != nil {
-		o.logger.Warn("orchestrator: phase services: list rules failed",
-			"phase_id", p.ID, "error", err)
-		return svcs
+		return svcs, fmt.Errorf("list the rules of phase %q: %w", p.ID, err)
 	}
+	var errs []error
 	for _, pr := range prs {
 		r, err := o.rules.Get(ctx, pr.RuleID)
 		if err != nil {
-			o.logger.Warn("orchestrator: phase services: load rule failed",
-				"rule_id", pr.RuleID, "error", err)
+			errs = append(errs, fmt.Errorf("load rule %q: %w", pr.RuleID, err))
 			continue
 		}
 		add(r.Service)
 	}
-	return svcs
+	return svcs, errors.Join(errs...)
+}
+
+// desiredServices is every service whose materialized desired state this
+// phase changes: the frozen services and rule targets (phaseServices), plus,
+// for a baseline, the services frozen anywhere in the experiment — the
+// baseline is what synthesizes their record rule (ActiveCacheBoxPhaseForService).
+// An error means the list is incomplete (see phaseServices).
+func (o *Orchestrator) desiredServices(ctx context.Context, p *model.ExperimentPhase) ([]string, error) {
+	svcs, err := o.phaseServices(ctx, p)
+	if !p.PersistCache {
+		return svcs, err
+	}
+	frozen, ferr := o.experimentFrozenServices(ctx, p.ExperimentID)
+	seen := make(map[string]struct{}, len(svcs))
+	for _, s := range svcs {
+		seen[s] = struct{}{}
+	}
+	for _, s := range frozen {
+		if _, ok := seen[s]; !ok {
+			seen[s] = struct{}{}
+			svcs = append(svcs, s)
+		}
+	}
+	return svcs, errors.Join(err, ferr)
+}
+
+// bumpDesired bumps the generation of every service this phase's desired
+// state touches (one bump each, in the same order every time) and returns the
+// targets — the generations instances must observe to have converged. Every
+// service it can resolve is bumped; a service it cannot resolve or bump is
+// missing from targets and named in the error (each one logged too). A caller
+// that waits must treat that error as a convergence failure: a missing target
+// is never "nothing to wait for".
+func (o *Orchestrator) bumpDesired(ctx context.Context, p *model.ExperimentPhase) (map[string]uint64, error) {
+	svcs, err := o.desiredServices(ctx, p)
+	if err != nil {
+		o.logger.Warn("orchestrator: resolve the services to bump failed", "phase_id", p.ID, "error", err)
+		err = fmt.Errorf("resolve the services to bump: %w", err)
+	}
+	errs := []error{err}
+	targets := map[string]uint64{}
+	for _, svc := range svcs {
+		gen, err := o.generations.Bump(ctx, svc)
+		if err != nil {
+			o.logger.Warn("orchestrator: bump generation failed", "phase_id", p.ID, "service", svc, "error", err)
+			errs = append(errs, fmt.Errorf("bump the generation of %q: %w", svc, err))
+			continue
+		}
+		targets[svc] = gen
+	}
+	return targets, errors.Join(errs...)
 }
 
 // =========================================================================
 // Fault-event audit trail
 // =========================================================================
 
-// recordFreezeEvents opens a cachebox fault event per frozen service.
-func (o *Orchestrator) recordFreezeEvents(ctx context.Context, p *model.ExperimentPhase) {
+// recordAuditTrail opens the phase's fault events — one cachebox event per
+// frozen service, one rule event per phase rule — for the entry holding claim,
+// which is about to start the phase's load, unless the phase already has open
+// events: the events stay open from the entry that first started the load to
+// the terminal transition, across a pause and its resume. The check and the
+// inserts run under the phase's transition lock while the claim holds
+// (writeClaimed), so of two entries that both reach their load (a pause and a
+// resume landing between an entry's post-gate check and here) exactly one
+// records. Failures are logged; the audit trail never fails an entry.
+func (o *Orchestrator) recordAuditTrail(ctx context.Context, p *model.ExperimentPhase, claim claimToken) {
 	if o.faultEvents == nil {
 		return
 	}
-	for _, fs := range p.FrozenServices {
-		detail, _ := json.Marshal(map[string]string{"mode": fs.Mode, "key_strategy": fs.KeyStrategy, "mutation_policy": fs.MutationPolicy})
-		ev := &model.PhaseFaultEvent{
-			ID: id.New("fevt"), PhaseID: p.ID, Source: "cachebox", Service: fs.Service,
-			Kind: "cachebox:" + fs.Mode, Detail: detail, StartedAt: time.Now(),
+	evs := append(o.freezeEvents(p), o.ruleEvents(ctx, p)...)
+	if len(evs) == 0 {
+		return
+	}
+	_, err := o.writeClaimed(p.ID, claim, func() error {
+		open, err := o.faultEvents.HasOpenForPhase(ctx, p.ID)
+		if err != nil {
+			return err
 		}
-		if err := o.faultEvents.Create(ctx, ev); err != nil {
-			o.logger.Warn("orchestrator: record cachebox event failed",
-				"phase_id", p.ID, "service", fs.Service, "error", err)
+		if open {
+			return nil // an earlier entry of this phase recorded the trail
 		}
+		for _, ev := range evs {
+			if err := o.faultEvents.Create(ctx, ev); err != nil {
+				o.logger.Warn("orchestrator: record fault event failed",
+					"phase_id", p.ID, "source", ev.Source, "service", ev.Service, "error", err)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		o.logger.Warn("orchestrator: record fault events: check for open events failed",
+			"phase_id", p.ID, "error", err)
 	}
 }
 
-// recordRuleEvents opens a rule fault event per phase rule.
-func (o *Orchestrator) recordRuleEvents(ctx context.Context, p *model.ExperimentPhase) {
-	if o.faultEvents == nil {
-		return
+// freezeEvents builds a cachebox fault event per frozen service.
+func (o *Orchestrator) freezeEvents(p *model.ExperimentPhase) []*model.PhaseFaultEvent {
+	evs := make([]*model.PhaseFaultEvent, 0, len(p.FrozenServices))
+	for _, fs := range p.FrozenServices {
+		detail, _ := json.Marshal(map[string]string{"mode": fs.Mode, "key_strategy": fs.KeyStrategy, "mutation_policy": fs.MutationPolicy})
+		evs = append(evs, &model.PhaseFaultEvent{
+			ID: id.New("fevt"), PhaseID: p.ID, Source: "cachebox", Service: fs.Service,
+			Kind: "cachebox:" + fs.Mode, Detail: detail, StartedAt: time.Now(),
+		})
 	}
+	return evs
+}
+
+// ruleEvents builds a rule fault event per phase rule; a rule that cannot be
+// read is logged and left out.
+func (o *Orchestrator) ruleEvents(ctx context.Context, p *model.ExperimentPhase) []*model.PhaseFaultEvent {
 	prs, err := o.experiments.ListPhaseRules(ctx, p.ID)
 	if err != nil {
 		o.logger.Warn("orchestrator: record rule events: list rules failed", "phase_id", p.ID, "error", err)
-		return
+		return nil
 	}
+	evs := make([]*model.PhaseFaultEvent, 0, len(prs))
 	for _, pr := range prs {
 		r, err := o.rules.Get(ctx, pr.RuleID)
 		if err != nil {
@@ -1012,15 +1241,12 @@ func (o *Orchestrator) recordRuleEvents(ctx context.Context, p *model.Experiment
 				"phase_id", p.ID, "rule_id", pr.RuleID, "error", err)
 			continue
 		}
-		ev := &model.PhaseFaultEvent{
+		evs = append(evs, &model.PhaseFaultEvent{
 			ID: id.New("fevt"), PhaseID: p.ID, Source: "rule", Service: r.Service,
 			Kind: o.ruleKind(ctx, r), StartedAt: time.Now(),
-		}
-		if err := o.faultEvents.Create(ctx, ev); err != nil {
-			o.logger.Warn("orchestrator: record rule event failed",
-				"phase_id", p.ID, "rule_id", r.ID, "error", err)
-		}
+		})
 	}
+	return evs
 }
 
 // ruleKind derives "category:fault_type" from a rule's fault spec; falls back
@@ -1043,13 +1269,35 @@ func (o *Orchestrator) ruleKind(ctx context.Context, r *model.Rule) string {
 // spawnPoller starts the zeus supervision goroutine for the phase and
 // records its cancel handle, replacing (and cancelling) any previous one.
 func (o *Orchestrator) spawnPoller(phaseID string, phaseDuration time.Duration) {
-	pollCtx, cancel := context.WithCancel(context.Background())
 	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.spawnPollerLocked(phaseID, phaseDuration)
+}
+
+// spawnPollerClaimed is spawnPoller for an entry: the poller starts only while
+// claim is still the phase's current one, checked under the lock that records
+// the poller and that every claim change takes, and the result reports whether
+// it started. An entry whose claim ended never records a poller, so it never
+// replaces (and cancels) the poller of the entry that holds the phase now; and
+// a pause after the poller is recorded finds it, since the pause cancels the
+// poller after its CAS.
+func (o *Orchestrator) spawnPollerClaimed(phaseID string, claim claimToken, phaseDuration time.Duration) bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if !o.holdsClaimLocked(phaseID, claim) {
+		return false
+	}
+	o.spawnPollerLocked(phaseID, phaseDuration)
+	return true
+}
+
+// spawnPollerLocked is spawnPoller's body; the caller holds o.mu.
+func (o *Orchestrator) spawnPollerLocked(phaseID string, phaseDuration time.Duration) {
+	pollCtx, cancel := context.WithCancel(context.Background())
 	if prev, ok := o.running[phaseID]; ok {
 		prev()
 	}
 	o.running[phaseID] = cancel
-	o.mu.Unlock()
 	go o.pollPhaseAttacks(pollCtx, phaseID, phaseDuration)
 }
 

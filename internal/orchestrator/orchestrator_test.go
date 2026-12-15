@@ -11,8 +11,9 @@
 //	MANTEION_TEST_DB=1 go test ./internal/orchestrator/ -v -count=1
 //
 // Zeus is faked with an httptest server speaking the attacks/workflows
-// surface; the atrocontrol controller runs against an empty SDK fleet
-// (fanout to zero targets), exactly like the legacy FSM suite.
+// surface. The SDK fleet is the sdk_instances table: empty unless a test
+// registers instances, whose polls and status reports the tests write
+// directly (fake_sdk_test.go) for the convergence barrier to read.
 package orchestrator
 
 import (
@@ -25,6 +26,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -35,6 +37,7 @@ import (
 	"manteion-go/internal/atropos"
 	"manteion-go/internal/cachestore"
 	"manteion-go/internal/db"
+	"manteion-go/internal/desired"
 	"manteion-go/internal/id"
 	"manteion-go/internal/model"
 	"manteion-go/internal/store"
@@ -46,6 +49,7 @@ import (
 // ----------------------------------------------------------------------------
 
 var (
+	testDSN          string // the database the harness opened, for a test that needs a connection of its own
 	testDB           *sql.DB
 	testExpRepo      *store.ExperimentRepo
 	testRuleRepo     *store.RuleRepo
@@ -66,6 +70,7 @@ func TestMain(m *testing.M) {
 	if dsn == "" {
 		dsn = "postgres://manteion:manteion@localhost:5432/manteion?sslmode=disable"
 	}
+	testDSN = dsn
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -78,7 +83,7 @@ func TestMain(m *testing.M) {
 	}
 
 	testExpRepo = store.NewExperimentRepo(testDB)
-	testRuleRepo = store.NewRuleRepo(testDB)
+	testRuleRepo = store.NewRuleRepo(testDB, nil)
 	testFaultRepo = store.NewFaultRepo(testDB)
 	testWorkloadRepo = store.NewWorkloadRepo(testDB)
 	testWorkflowRepo = store.NewWorkflowRepo(testDB)
@@ -90,31 +95,43 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
-// newOrch builds an orchestrator against the shared repos, an empty SDK
-// fleet, and (optionally) a fake zeus. Poll cadence is tightened so the
+// newOrch builds an orchestrator against the shared repos, the registered
+// SDK fleet, and (optionally) a fake zeus. Poll cadence is tightened so the
 // suite runs in seconds.
 func newOrch(t *testing.T, zeusURL string) *Orchestrator {
 	t.Helper()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	controller := atrocontrol.New(
-		atropos.NewClient(atropos.WithHTTPClient(&http.Client{Timeout: time.Second})),
-		&atrocontrol.RepoResolver{Repo: testSDKRepo},
-		atrocontrol.WithDefaultTimeout(time.Second),
-		atrocontrol.WithLogger(logger),
-	)
+	controller := newTestController(&atrocontrol.RepoResolver{Repo: testSDKRepo}, logger)
 	var zc *zeus.Client
 	if zeusURL != "" {
 		zc = zeus.NewClient(zeusURL)
 	}
+	gens := desired.NewGenerations(store.NewGenerationRepo(testDB), desired.NewBroker())
 	o := New(testExpRepo, testRuleRepo, testFaultRepo, testWorkloadRepo, testWorkflowRepo,
-		controller, nil, zc, cachestore.New(t.TempDir()), store.NewPhaseFaultEventRepo(testDB), logger)
+		controller, nil, zc, cachestore.New(t.TempDir()), store.NewPhaseFaultEventRepo(testDB),
+		store.NewReplayArtifactRepo(testDB), gens, logger)
 	o.WithPollInterval(50 * time.Millisecond)
 	o.WithMaxPollDuration(15 * time.Second)
 	// Keep the drain barrier fast so tests never wait the 30s production bound;
 	// tests that exercise the gate directly override these.
 	o.WithDrainTimeout(500 * time.Millisecond)
 	o.WithDrainPollInterval(20 * time.Millisecond)
+	// Likewise the convergence barrier: an instance that never acks costs a
+	// test 300ms at an exit. Tests that wait for convergence raise the bound.
+	o.WithConvergeTimeout(300 * time.Millisecond)
+	o.WithConvergePollInterval(20 * time.Millisecond)
 	return o
+}
+
+// newTestController is the atrocontrol controller the tests' orchestrators
+// use: instances resolved through resolver, one-second instance calls.
+func newTestController(resolver atrocontrol.InstanceResolver, logger *slog.Logger) *atrocontrol.Controller {
+	return atrocontrol.New(
+		atropos.NewClient(atropos.WithHTTPClient(&http.Client{Timeout: time.Second})),
+		resolver,
+		atrocontrol.WithDefaultTimeout(time.Second),
+		atrocontrol.WithLogger(logger),
+	)
 }
 
 // mkExperiment creates a planned experiment with n pending phases.
@@ -240,6 +257,27 @@ type fakeZeus struct {
 	runsReject *fakeReject
 	runsDrop   bool
 	runReasons map[string]string
+	// runGetStatus, when non-zero, makes GET /runs/{id} answer that status
+	// with no run (a zeus that is up but erroring: transient for the poller).
+	runGetStatus int
+	// runStartHook and attackStartHook, when set, run inside POST .../runs
+	// and POST /attacks before the driver is accepted: something that lands
+	// while an entry is starting its load.
+	runStartHook    func()
+	attackStartHook func()
+	// stopHook, when set, runs inside DELETE /runs/{id} and DELETE
+	// /attacks/{id} (kind "run" or "attack") before the stop applies:
+	// something that lands while a teardown is stopping a phase's load. A
+	// stop for a driver the fake did not know when the request arrived stays
+	// a no-op (an attack's is answered 404, as zeus does), even if the driver
+	// is accepted while the hook runs.
+	stopHook func(kind, id string)
+	// workflowCalls records each workflow materialization call ("DELETE <id>"
+	// or "POST"), in order; workflowHook, when set, runs inside each one
+	// before it is answered: something that lands while an entry materializes
+	// the phase's workflows.
+	workflowCalls []string
+	workflowHook  func()
 }
 
 // fakeReject is a canned non-2xx answer for POST .../runs.
@@ -267,8 +305,11 @@ func newFakeZeus(t *testing.T) *fakeZeus {
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		f.mu.Lock()
-		reject, drop := f.runsReject, f.runsDrop
+		reject, drop, hook := f.runsReject, f.runsDrop, f.runStartHook
 		f.mu.Unlock()
+		if hook != nil {
+			hook()
+		}
 		if drop {
 			panic(http.ErrAbortHandler) // close the connection without a response
 		}
@@ -291,7 +332,12 @@ func newFakeZeus(t *testing.T) *fakeZeus {
 		f.mu.Lock()
 		st, ok := f.runs[r.PathValue("run_id")]
 		reason := f.runReasons[r.PathValue("run_id")]
+		getStatus := f.runGetStatus
 		f.mu.Unlock()
+		if getStatus != 0 {
+			w.WriteHeader(getStatus)
+			return
+		}
 		if !ok {
 			w.WriteHeader(http.StatusNotFound)
 			return
@@ -319,7 +365,14 @@ func newFakeZeus(t *testing.T) *fakeZeus {
 	})
 	mux.HandleFunc("DELETE /api/v1/runs/{run_id}", func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
-		if _, ok := f.runs[r.PathValue("run_id")]; ok {
+		stop := f.stopHook
+		_, known := f.runs[r.PathValue("run_id")]
+		f.mu.Unlock()
+		if stop != nil {
+			stop("run", r.PathValue("run_id"))
+		}
+		f.mu.Lock()
+		if _, ok := f.runs[r.PathValue("run_id")]; ok && known {
 			f.runs[r.PathValue("run_id")] = "stopped"
 		}
 		f.mu.Unlock()
@@ -330,6 +383,12 @@ func newFakeZeus(t *testing.T) *fakeZeus {
 			ID string `json:"id"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
+		f.mu.Lock()
+		hook := f.attackStartHook
+		f.mu.Unlock()
+		if hook != nil {
+			hook()
+		}
 		if req.ID == "" {
 			req.ID = id.New("atk")
 		}
@@ -353,6 +412,18 @@ func newFakeZeus(t *testing.T) *fakeZeus {
 	})
 	mux.HandleFunc("DELETE /api/v1/attacks/{id}", func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
+		stop := f.stopHook
+		_, known := f.attacks[r.PathValue("id")]
+		f.mu.Unlock()
+		if stop != nil {
+			stop("attack", r.PathValue("id"))
+		}
+		if !known {
+			// zeus answers a stop of an attack it does not know with 404.
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		f.mu.Lock()
 		if a, ok := f.attacks[r.PathValue("id")]; ok {
 			a.status = "stopped"
 		}
@@ -370,9 +441,11 @@ func newFakeZeus(t *testing.T) *fakeZeus {
 		_ = json.NewEncoder(w).Encode(a.result)
 	})
 	mux.HandleFunc("POST /api/v1/workflows", func(w http.ResponseWriter, r *http.Request) {
+		f.workflowCall("POST")
 		w.WriteHeader(http.StatusCreated)
 	})
 	mux.HandleFunc("DELETE /api/v1/workflows/{id}", func(w http.ResponseWriter, r *http.Request) {
+		f.workflowCall("DELETE " + r.PathValue("id"))
 		w.WriteHeader(http.StatusNoContent)
 	})
 
@@ -452,6 +525,73 @@ func (f *fakeZeus) runDataset(runID string) (string, bool) {
 	defer f.mu.Unlock()
 	ds, ok := f.runDatasets[runID]
 	return ds, ok
+}
+
+// workflowCall records one workflow materialization call and runs the
+// workflow hook, outside the fake's lock.
+func (f *fakeZeus) workflowCall(call string) {
+	f.mu.Lock()
+	f.workflowCalls = append(f.workflowCalls, call)
+	hook := f.workflowHook
+	f.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+}
+
+// onWorkflowCall makes fn run inside every workflow DELETE and POST before it
+// is answered (workflowHook).
+func (f *fakeZeus) onWorkflowCall(fn func()) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.workflowHook = fn
+}
+
+// workflowCallLog returns the workflow materialization calls made so far.
+func (f *fakeZeus) workflowCallLog() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.workflowCalls)
+}
+
+// onRunStart makes fn run inside every POST .../runs before the run is
+// accepted (runStartHook).
+func (f *fakeZeus) onRunStart(fn func()) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.runStartHook = fn
+}
+
+// onAttackStart makes fn run inside every POST /attacks before the attack is
+// accepted (attackStartHook).
+func (f *fakeZeus) onAttackStart(fn func()) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.attackStartHook = fn
+}
+
+// onStop makes fn run inside every DELETE of a run or an attack before the
+// stop applies (stopHook).
+func (f *fakeZeus) onStop(fn func(kind, id string)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.stopHook = fn
+}
+
+// driverStatuses reports the status of every run and every attack the fake
+// knows, by id.
+func (f *fakeZeus) driverStatuses() (runs, attacks map[string]string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	runs = make(map[string]string, len(f.runs))
+	for id, st := range f.runs {
+		runs[id] = st
+	}
+	attacks = make(map[string]string, len(f.attacks))
+	for id, a := range f.attacks {
+		attacks[id] = a.status
+	}
+	return runs, attacks
 }
 
 // completeAllRuns marks every started workflow run completed so the poller
@@ -765,6 +905,53 @@ func TestRecover(t *testing.T) {
 	}
 }
 
+// Recover tells a rules-only running phase (nothing configured to start) from
+// one with configured load but no recorded driver handle: an entry interrupted
+// by the restart, during its convergence wait or before zeus took its first
+// driver. The first is auto-completed as before; the second never started its
+// load, so completing it would run a verdict and harvest over no traffic and
+// advance the scheduler: it is failed instead, naming the restart.
+func TestRecover_EntryInterruptedBeforeLoadFails(t *testing.T) {
+	ctx := context.Background()
+	o := newOrch(t, "") // no zeus: the cases are decided before any reconcile
+	running := func(exp *model.Experiment, ph *model.ExperimentPhase) {
+		t.Helper()
+		if err := testExpRepo.UpdateStatus(ctx, exp.ID, "running"); err != nil {
+			t.Fatal(err)
+		}
+		if err := testExpRepo.UpdatePhaseStatus(ctx, ph.ID, "running"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Interrupted: a configured workflow, no zeus handle recorded.
+	expA, phasesA := mkExperiment(t, 2)
+	attachAttackWorkflow(t, phasesA[0].ID, model.PhaseWorkflow{VUs: 1, DurationSec: 1, TargetURL: "http://frontend:8080/"})
+	running(expA, phasesA[0])
+
+	// Rules-only: nothing configured to start.
+	expB, phasesB := mkExperiment(t, 1)
+	running(expB, phasesB[0])
+
+	if err := o.Recover(ctx); err != nil {
+		t.Fatalf("recover: %v", err)
+	}
+
+	waitFor(t, "experiment A failed", 10*time.Second, func() bool { return getExp(t, expA.ID).Status == "failed" })
+	got := getPhase(t, phasesA[0].ID)
+	if got.Status != "failed" || got.FailureReason != "entry interrupted by a manteion restart; create a new phase to retry" {
+		t.Errorf("A phase 0 = %s (%q), want failed with the restart reason", got.Status, got.FailureReason)
+	}
+	if got := getPhase(t, phasesA[1].ID); got.Status != "skipped" {
+		t.Errorf("A phase 1 status %q, want skipped", got.Status)
+	}
+
+	waitFor(t, "experiment B completed", 10*time.Second, func() bool { return getExp(t, expB.ID).Status == "completed" })
+	if got := getPhase(t, phasesB[0].ID); got.Status != "completed" {
+		t.Errorf("B phase 0 status %q, want completed (a rules-only phase auto-completes)", got.Status)
+	}
+}
+
 func TestPhaseFaultEventsAuditTrail(t *testing.T) {
 	ctx := context.Background()
 	o := newOrch(t, "") // no zeus → driver-less phases auto-complete
@@ -796,13 +983,15 @@ func TestPhaseFaultEventsAuditTrail(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// A cooperative SDK instance for frontend: verify-commits the preload and
-	// accepts the freeze, so the frozen phase clears the MANT-1 gates. The
-	// baseline's drain will degrade (this registered instance sends no drain
-	// report in-test), so allow a degraded baseline — this test asserts audit
-	// events, not drain fidelity.
-	sdk := newFakeSDK(t, true)
-	registerSDK(t, "frontend", sdk.server.URL)
+	// A cooperative SDK instance for frontend: it observes every bump and
+	// commits the replay set the frozen phase assigns, so both phases clear
+	// the converge gate. The baseline's drain will degrade (this registered
+	// instance sends no drain report in-test), so allow a degraded baseline —
+	// this test asserts audit events, not drain fidelity.
+	sdk := newFakeSDK(t)
+	instID := registerSDK(t, "frontend", sdk.server.URL)
+	ackAssigned(t, o, instID, fp.ID, "frontend", "committed")
+	o.WithConvergeTimeout(5 * time.Second) // returns once the instance acks
 	o.WithAllowDegradedBaseline(true)
 
 	// Attach a cachebox-action rule to fp so recordRuleEvents fires.
@@ -969,6 +1158,13 @@ func TestRunDrivenPhase_CompletesOnRunAndAttack(t *testing.T) {
 			return false
 		}
 		return pws[0].ZeusRunID != "" && pws[0].ZeusAttackID != ""
+	})
+	// The attack id is persisted before zeus accepts the attack, so the row can
+	// name it while the fake does not know it yet: completeAll would then
+	// complete nothing, the attack would stay running, and the phase would
+	// never complete. Wait until the fake holds it.
+	waitFor(t, "zeus accepted phase 1's attack", 5*time.Second, func() bool {
+		return fz.attackCount() == 1
 	})
 
 	// Completing only the attack must NOT finish the phase -- the run is still

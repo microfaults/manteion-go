@@ -1,12 +1,21 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"net/http"
 
 	"manteion-go/internal/model"
 	"manteion-go/internal/store"
 )
+
+// faultConfigDeleter is the slice of the fault-config repo the delete handler
+// depends on, so its test can inject a DB-free fake (the sdkInstances /
+// serviceRules pattern). NewServer wires the real repo into it.
+type faultConfigDeleter interface {
+	Get(ctx context.Context, id string) (*model.FaultConfig, error)
+	Delete(ctx context.Context, id string) error
+}
 
 // handleCreateFaultConfig registers a long-running fault in the "ready" state.
 // It is not applied to any instance until fired.
@@ -51,10 +60,24 @@ func (s *Server) handleListFaultConfigs(w http.ResponseWriter, r *http.Request) 
 }
 
 // handleDeleteFaultConfig removes a fault config. Deleting an active config
-// stops it: the next poll omits it and the SDK reconciles it away.
+// stops it: the service's generation is bumped, so the next poll omits it and
+// the SDK reconciles it away.
 func (s *Server) handleDeleteFaultConfig(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	if err := s.faultConfigs.Delete(r.Context(), id); err != nil {
+	ctx := r.Context()
+
+	// Read the config first: its service is the generation to bump once it is gone.
+	cfg, err := s.configDeleter.Get(ctx, id)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "fault config not found")
+			return
+		}
+		s.logger.Error("read fault config for delete failed", "id", id, "error", err)
+		writeError(w, http.StatusInternalServerError, "failed to delete fault config")
+		return
+	}
+	if err := s.configDeleter.Delete(ctx, id); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "fault config not found")
 			return
@@ -63,6 +86,7 @@ func (s *Server) handleDeleteFaultConfig(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusInternalServerError, "failed to delete fault config")
 		return
 	}
+	s.bumpGeneration(ctx, cfg.Service)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -96,10 +120,11 @@ func (s *Server) handleFireFaultConfig(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to fire fault config")
 		return
 	}
-	// Bump the desired-state version so the next poll returns 200 and the SDK
-	// reconciles the new fault into its active set, and nudge the service's SSE
-	// subscribers so they re-poll immediately instead of waiting for the tick.
-	s.bumpAndBroadcast(ctx, cfg.Service)
+	// The fault changes the service's document, so a poll naming the previous
+	// ETag gets a 200 and the SDK reconciles the fault into its active set. The
+	// generation bump wakes the service's held polls, which answer now instead
+	// of when their wait runs out, and nudges SSE subscribers.
+	s.bumpGeneration(ctx, cfg.Service)
 	s.logger.Info("fault config fired", "id", id, "service", cfg.Service)
 
 	fired, err := s.faultConfigs.Get(ctx, id)
@@ -134,7 +159,19 @@ func (s *Server) handleCancelFaultConfig(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusInternalServerError, "failed to cancel fault config")
 		return
 	}
-	s.bumpAndBroadcast(ctx, cfg.Service)
+	s.bumpGeneration(ctx, cfg.Service)
 	s.logger.Info("fault config cancelled", "id", id, "service", cfg.Service)
 	writeJSON(w, http.StatusOK, map[string]any{"id": id, "status": model.FaultConfigCancelled})
+}
+
+// bumpGeneration bumps a service's desired-state generation after an input
+// change made outside the rule repo (fault configs fire/cancel/delete/expire).
+// Held polls wake and SSE subscribers are nudged by Generations itself.
+// Best-effort: the write that made the bump necessary has already committed, so
+// the bump runs on a context a client hang-up cannot cancel, and a failure is
+// only logged.
+func (s *Server) bumpGeneration(ctx context.Context, service string) {
+	if _, err := s.generations.Bump(context.WithoutCancel(ctx), service); err != nil {
+		s.logger.Warn("bump generation failed", "service", service, "error", err)
+	}
 }

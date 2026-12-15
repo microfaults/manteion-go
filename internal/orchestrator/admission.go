@@ -2,8 +2,11 @@ package orchestrator
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
+
+	"manteion-go/internal/model"
 )
 
 // experimentServiceSet is the set of services an experiment touches: the union,
@@ -18,7 +21,12 @@ func (o *Orchestrator) experimentServiceSet(ctx context.Context, experimentID st
 	}
 	set := map[string]bool{}
 	for _, p := range phases {
-		for _, svc := range o.phaseServices(ctx, p) {
+		svcs, err := o.phaseServices(ctx, p)
+		if err != nil {
+			o.logger.Warn("orchestrator: admission: phase services incomplete",
+				"phase_id", p.ID, "error", err)
+		}
+		for _, svc := range svcs {
 			set[svc] = true
 		}
 	}
@@ -55,6 +63,47 @@ func (o *Orchestrator) checkServiceOverlap(ctx context.Context, experimentID str
 			sort.Strings(shared)
 			return &ErrServiceOverlap{ExperimentID: experimentID, RunningExperimentID: rid, Services: shared}
 		}
+	}
+	return nil
+}
+
+// checkCacheBoxRuleAgreement refuses, ErrValidation, to start an experiment
+// or one of its phases while a user-authored cache-box rule attached to any of
+// its phases does not key like the frozen-service config of its service
+// (model.ValidateCacheBoxStrategyAgreement): the attach checked it, but a rule
+// can be edited after it was attached. The check is experiment-wide because a
+// baseline records every service the experiment freezes.
+//
+// A read that fails (phases, phase rules, a rule) is not a refusal: the error
+// wraps errAgreementUnchecked, not ErrValidation, so nothing is decided about
+// the plan. The caller refuses the start, a pending phase stays pending, and
+// the scheduler leaves it so (logged at WARN): the next advance or a recovery
+// checks again.
+var errAgreementUnchecked = errors.New("the agreement could not be checked")
+
+func (o *Orchestrator) checkCacheBoxRuleAgreement(ctx context.Context, experimentID string) error {
+	phases, err := o.experiments.ListPhasesForExperiment(ctx, experimentID)
+	if err != nil {
+		return fmt.Errorf("orchestrator: cache-box rule agreement: list phases: %w: %w", errAgreementUnchecked, err)
+	}
+	keying := make([]model.ExperimentPhase, 0, len(phases))
+	var rules []*model.Rule
+	for _, p := range phases {
+		keying = append(keying, model.ExperimentPhase{Name: p.Name, FrozenServices: p.FrozenServices})
+		prs, err := o.experiments.ListPhaseRules(ctx, p.ID)
+		if err != nil {
+			return fmt.Errorf("orchestrator: cache-box rule agreement: list rules of phase %q: %w: %w", p.ID, errAgreementUnchecked, err)
+		}
+		for _, pr := range prs {
+			r, err := o.rules.Get(ctx, pr.RuleID)
+			if err != nil {
+				return fmt.Errorf("orchestrator: cache-box rule agreement: load rule %q: %w: %w", pr.RuleID, errAgreementUnchecked, err)
+			}
+			rules = append(rules, r)
+		}
+	}
+	if err := model.ValidateCacheBoxStrategyAgreement(keying, rules...); err != nil {
+		return validationError(fmt.Errorf("orchestrator: %w", err))
 	}
 	return nil
 }

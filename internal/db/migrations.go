@@ -112,6 +112,10 @@ var migrations = []migration{
 	{9, "cachebox_key_strategy: add exact_with_host_norm (id-blind path keying, exp8)", migration9},
 	{10, "phase_workflows: dataset_id (zeus dataset per workflow; NULL = MANTEION_ZEUS_DATASET_ID fallback)", migration10},
 	{11, "experiments + experiment_phases: failure_reason (why a failed row failed)", migration11},
+	{12, "sdk_instances: host/capabilities + observed state; service_generations (desired-state v1)", migration12},
+	{13, "replay_artifacts: content-addressed replay sets per (phase, service) (desired-state v1)", migration13},
+	{14, "sdk_instances: applied_generation (the generation the stored status report was applied at)", migration14},
+	{15, "opa_policies + policy_decisions (OPA harness)", migration15},
 }
 
 // Migrate applies any pending migrations to the database.
@@ -658,4 +662,95 @@ ALTER TABLE phase_workflows ADD COLUMN IF NOT EXISTS dataset_id TEXT NULL;
 const migration11 = `
 ALTER TABLE experiment_phases ADD COLUMN IF NOT EXISTS failure_reason TEXT NULL;
 ALTER TABLE experiments       ADD COLUMN IF NOT EXISTS failure_reason TEXT NULL;
+`
+
+// migration12 is the desired-state protocol v1 (docs/plans/2026-10-30-desired-state-*):
+// what each SDK instance advertised at registration (host, capabilities) and
+// what it has observed since (generation, etag, unsupported rules, errors,
+// replay-set state), plus the per-service generation the materializer stamps
+// on every document. Absent service row = generation 1. Lists are JSONB
+// (the schema has no TEXT[] columns); IF NOT EXISTS keeps the step re-runnable.
+const migration12 = `
+ALTER TABLE sdk_instances
+    ADD COLUMN IF NOT EXISTS host_kind            TEXT NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS capabilities         JSONB,
+    ADD COLUMN IF NOT EXISTS observed_generation  BIGINT NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS observed_etag        TEXT NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS observed_unsupported JSONB,
+    ADD COLUMN IF NOT EXISTS observed_errors      JSONB,
+    ADD COLUMN IF NOT EXISTS replay_set_id        TEXT NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS replay_set_state     TEXT NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS observed_at          TIMESTAMPTZ;
+
+CREATE TABLE IF NOT EXISTS service_generations (
+    service    TEXT PRIMARY KEY,
+    generation BIGINT NOT NULL DEFAULT 1,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+`
+
+// migration13 records replay-set artifacts (desired-state v1 §2): the
+// content-addressed NDJSON file built from a baseline recording at isolation
+// phase entry and assigned to the (phase, service) it is installed under. The
+// id repeats across phases that replay the same recording (same bytes, same
+// file); the pair is the key. Rows go with their phase; the file on disk is
+// left for the operator (artifacts are small and immutable).
+const migration13 = `
+CREATE TABLE IF NOT EXISTS replay_artifacts (
+    id            TEXT NOT NULL,                       -- 'sha256:<hex>' of the file bytes
+    experiment_id TEXT NOT NULL REFERENCES experiments(id) ON DELETE CASCADE,
+    phase_id      TEXT NOT NULL REFERENCES experiment_phases(id) ON DELETE CASCADE,
+    service       TEXT NOT NULL,
+    entry_count   BIGINT NOT NULL,
+    w5_sha256     TEXT NOT NULL,                       -- §W5 digest over the entries
+    size_bytes    BIGINT NOT NULL,
+    path          TEXT NOT NULL,
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (phase_id, service)
+);
+CREATE INDEX IF NOT EXISTS idx_replay_artifacts_id ON replay_artifacts(id);
+`
+
+// migration14 records the generation an instance's last stored status report
+// was applied at. The report writes it together with its replay-set id and
+// state, so the pair says which generation that state belongs to: artifact ids
+// are content hashes that recur across phases off one baseline, and a
+// committed state from an older generation is no evidence the instance holds
+// the set under the new pair. A report applied below the stored value is a
+// stale snapshot and writes nothing. Register resets it to 0 with the rest of
+// the observed state. IF NOT EXISTS keeps the step re-runnable.
+const migration14 = `
+ALTER TABLE sdk_instances ADD COLUMN IF NOT EXISTS applied_generation BIGINT NOT NULL DEFAULT 0;
+`
+
+// migration15 adds the OPA harness: opa_policies holds Rego policies whose
+// inputs are live telemetry and whose outputs are rule mutations;
+// policy_decisions is the decision log, one row per evaluation, pruned per
+// policy to PolicyDecisionRepo's retention. The epoch guard compares
+// max(version) with len(migrations), so the list must stay contiguous: a gap
+// makes every later start refuse the database.
+const migration15 = `
+CREATE TABLE opa_policies (
+    id          TEXT PRIMARY KEY,                   -- 'opa-<uuidv7>'
+    name        TEXT NOT NULL UNIQUE,
+    enabled     BOOLEAN NOT NULL DEFAULT false,
+    rego        TEXT NOT NULL,
+    interval_s  INT NOT NULL DEFAULT 30,
+    cooldown_s  INT NOT NULL DEFAULT 0,
+    inputs      JSONB NOT NULL DEFAULT '[]',        -- [{name, source, query, kind}]
+    scope       JSONB NOT NULL DEFAULT '{}',        -- {services: [...]}
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE policy_decisions (
+    id           TEXT PRIMARY KEY,                  -- 'pdec-<uuidv7>'
+    policy_id    TEXT NOT NULL REFERENCES opa_policies(id) ON DELETE CASCADE,
+    evaluated_at TIMESTAMPTZ NOT NULL,
+    input_digest TEXT NOT NULL DEFAULT '',
+    mutations    JSONB NOT NULL DEFAULT '[]',       -- [opaharness.MutationResult]
+    applied      BOOLEAN NOT NULL DEFAULT false,
+    error        TEXT
+);
+CREATE INDEX idx_policy_decisions_policy_time ON policy_decisions(policy_id, evaluated_at DESC);
 `

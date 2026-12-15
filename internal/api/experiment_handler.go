@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"manteion-go/internal/model"
+	"manteion-go/internal/orchestrator"
 	"manteion-go/internal/store"
 )
 
@@ -202,7 +203,7 @@ func (s *Server) handleCreateExperiment(w http.ResponseWriter, r *http.Request) 
 			}
 		}
 		phases[i] = phase
-		phasesForCheck[i] = model.ExperimentPhase{FrozenServices: ph.FrozenServices}
+		phasesForCheck[i] = model.ExperimentPhase{Name: ph.Name, FrozenServices: ph.FrozenServices}
 	}
 	if err := model.ValidateCacheBoxStrategyAgreement(phasesForCheck); err != nil {
 		writeValidation(w, err.Error())
@@ -210,6 +211,13 @@ func (s *Server) handleCreateExperiment(w http.ResponseWriter, r *http.Request) 
 	}
 
 	ctx := r.Context()
+	var planRules []string
+	for _, ph := range req.Phases {
+		planRules = append(planRules, ph.RuleIDs...)
+	}
+	if !s.checkCacheBoxRuleAgreement(ctx, w, phasesForCheck, planRules) {
+		return
+	}
 	if err := s.experiments.Create(ctx, exp); err != nil {
 		s.logger.Error("create experiment failed", "error", err)
 		writeMappedError(w, err)
@@ -337,12 +345,16 @@ func (s *Server) handleStartExperiment(w http.ResponseWriter, r *http.Request) {
 	if !s.preflightExperimentDatasets(w, r, id) {
 		return
 	}
-	if err := s.orch.StartExperiment(r.Context(), id); err != nil {
+	// Detach from the request context, as pause and stop do: starting the
+	// first phase waits up to MANTEION_CONVERGE_TIMEOUT for its fleet, and a
+	// client hanging up meanwhile must not abort that entry.
+	ctx := context.WithoutCancel(r.Context())
+	if err := s.orch.StartExperiment(ctx, id); err != nil {
 		s.logger.Error("start experiment failed", "error", err, "experiment_id", id)
 		writeErrorFor(w, err, "experiment", err.Error())
 		return
 	}
-	resp, err := s.composeExperimentDetail(r.Context(), id)
+	resp, err := s.composeExperimentDetail(ctx, id)
 	if err != nil {
 		writeErrorCode(w, http.StatusInternalServerError, codeInternal, "experiment started but detail unavailable", nil)
 		return
@@ -356,7 +368,10 @@ func (s *Server) handleStartExperiment(w http.ResponseWriter, r *http.Request) {
 // paused phase gates the orchestrator's scheduler.
 func (s *Server) handlePauseExperiment(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	if err := s.orch.PauseExperiment(r.Context(), id); err != nil {
+	// Detach from the request context, as stop does: once a phase is marked
+	// paused, a client disconnect must not skip stopping its load and the
+	// generation bump that wakes the held long-polls.
+	if err := s.orch.PauseExperiment(context.WithoutCancel(r.Context()), id); err != nil {
 		s.logger.Error("pause experiment failed", "experiment_id", id, "error", err)
 		writeErrorFor(w, err, "experiment", err.Error())
 		return
@@ -366,7 +381,11 @@ func (s *Server) handlePauseExperiment(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleResumeExperiment(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	if err := s.orch.ResumeExperiment(r.Context(), id); err != nil {
+	// Detach from the request context: a resume waits up to
+	// MANTEION_CONVERGE_TIMEOUT for its fleet, and a client hanging up
+	// meanwhile must not abort it (504 not_converged when the fleet does not
+	// converge; the phase stays paused).
+	if err := s.orch.ResumeExperiment(context.WithoutCancel(r.Context()), id); err != nil {
 		s.logger.Error("resume experiment failed", "experiment_id", id, "error", err)
 		writeErrorFor(w, err, "experiment", err.Error())
 		return
@@ -376,7 +395,11 @@ func (s *Server) handleResumeExperiment(w http.ResponseWriter, r *http.Request) 
 
 func (s *Server) handleCancelExperiment(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	if err := s.orch.CancelExperiment(r.Context(), id); err != nil {
+	// Detach from the request context, as the phase stop does: ending the
+	// experiment finishes every phase still in flight, each through its exit
+	// wait (up to MANTEION_CONVERGE_TIMEOUT), and a client hanging up meanwhile
+	// must not leave the phases after it unfinished.
+	if err := s.orch.CancelExperiment(context.WithoutCancel(r.Context()), id); err != nil {
 		s.logger.Error("cancel experiment failed", "experiment_id", id, "error", err)
 		writeErrorFor(w, err, "experiment", err.Error())
 		return
@@ -387,7 +410,8 @@ func (s *Server) handleCancelExperiment(w http.ResponseWriter, r *http.Request) 
 func (s *Server) handleStopExperiment(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	finalStatus := r.URL.Query().Get("status")
-	if err := s.orch.StopExperiment(r.Context(), id, finalStatus); err != nil {
+	// Detached from the request context, as cancel is.
+	if err := s.orch.StopExperiment(context.WithoutCancel(r.Context()), id, finalStatus); err != nil {
 		s.logger.Error("stop experiment failed", "error", err, "experiment_id", id)
 		writeErrorFor(w, err, "experiment", err.Error())
 		return
@@ -439,6 +463,16 @@ func (s *Server) handleCreatePhase(w http.ResponseWriter, r *http.Request) {
 		Status:         "pending",
 		FrozenServices: req.FrozenServices,
 		PersistCache:   req.PersistCache,
+	}
+	// Every rule the experiment attaches, this phase's included, must key like
+	// the experiment's freezes with this phase's own frozen services among them,
+	// and those freezes must agree with the siblings' (MANT-4(d)): a phase that
+	// only freezes a service a sibling's cache-box rule covers is checked too.
+	{
+		phasesForCheck, ruleIDs, ok := s.experimentKeying(ctx, w, expID, phase, req.RuleIDs)
+		if !ok || !s.checkCacheBoxRuleAgreement(ctx, w, phasesForCheck, ruleIDs) {
+			return
+		}
 	}
 	// A missing parent surfaces from the insert as ErrNotFound.
 	if err := s.experiments.CreatePhase(ctx, phase); err != nil {
@@ -516,11 +550,19 @@ func (s *Server) handleUpdatePhase(w http.ResponseWriter, r *http.Request) {
 		if p.ID == phase.ID {
 			p = phase
 		}
-		phasesForCheck = append(phasesForCheck, model.ExperimentPhase{FrozenServices: p.FrozenServices})
+		phasesForCheck = append(phasesForCheck, model.ExperimentPhase{Name: p.Name, FrozenServices: p.FrozenServices})
 	}
 	if err := model.ValidateCacheBoxStrategyAgreement(phasesForCheck); err != nil {
 		writeValidation(w, err.Error())
 		return
+	}
+	// Every rule the experiment attaches, this phase's as edited, must key like
+	// the experiment's freezes as edited.
+	{
+		phasesForCheck, ruleIDs, ok := s.experimentKeying(ctx, w, expID, phase, req.RuleIDs)
+		if !ok || !s.checkCacheBoxRuleAgreement(ctx, w, phasesForCheck, ruleIDs) {
+			return
+		}
 	}
 
 	edit := store.PhaseEdit{Workflows: req.Workflows, RuleIDs: req.RuleIDs}
@@ -529,6 +571,68 @@ func (s *Server) handleUpdatePhase(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, s.composePhaseDetail(ctx, phase))
+}
+
+// experimentKeying collects what the cache-box rule agreement is checked over
+// when phase (new or edited) is attached to expID: the frozen-service configs
+// of every phase of the experiment, phase's own substituted, and the ids of
+// every rule the experiment attaches — phase's are ruleIDs when the request
+// names them (nil keeps the attached ones). ok is false once a 500 has been
+// written.
+func (s *Server) experimentKeying(ctx context.Context, w http.ResponseWriter, expID string, phase *model.ExperimentPhase, ruleIDs []string) ([]model.ExperimentPhase, []string, bool) {
+	siblings, err := s.experiments.ListPhasesForExperiment(ctx, expID)
+	if err != nil {
+		s.logger.Error("list phases failed", "error", err, "experiment_id", expID)
+		writeErrorCode(w, http.StatusInternalServerError, codeInternal, "failed to list phases", nil)
+		return nil, nil, false
+	}
+	phases := []model.ExperimentPhase{{Name: phase.Name, FrozenServices: phase.FrozenServices}}
+	ids := append([]string(nil), ruleIDs...)
+	for _, p := range siblings {
+		if p.ID == phase.ID && ruleIDs != nil {
+			continue
+		}
+		if p.ID != phase.ID {
+			phases = append(phases, model.ExperimentPhase{Name: p.Name, FrozenServices: p.FrozenServices})
+		}
+		prs, err := s.experiments.ListPhaseRules(ctx, p.ID)
+		if err != nil {
+			s.logger.Error("list phase rules failed", "error", err, "phase_id", p.ID)
+			writeErrorCode(w, http.StatusInternalServerError, codeInternal, "failed to list phase rules", nil)
+			return nil, nil, false
+		}
+		for _, pr := range prs {
+			ids = append(ids, pr.RuleID)
+		}
+	}
+	return phases, ids, true
+}
+
+// checkCacheBoxRuleAgreement refuses, 422 validation, a plan whose
+// user-authored cache-box rules (among ruleIDs) do not key like the
+// frozen-service config of their service in phases
+// (model.ValidateCacheBoxStrategyAgreement). An id that names no rule is
+// skipped: the attach itself refuses it. ok is false once a response has been
+// written.
+func (s *Server) checkCacheBoxRuleAgreement(ctx context.Context, w http.ResponseWriter, phases []model.ExperimentPhase, ruleIDs []string) bool {
+	rules := make([]*model.Rule, 0, len(ruleIDs))
+	for _, id := range ruleIDs {
+		r, err := s.rules.Get(ctx, id)
+		if errors.Is(err, store.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			s.logger.Error("load rule failed", "error", err, "rule_id", id)
+			writeErrorCode(w, http.StatusInternalServerError, codeInternal, "failed to load rule", nil)
+			return false
+		}
+		rules = append(rules, r)
+	}
+	if err := model.ValidateCacheBoxStrategyAgreement(phases, rules...); err != nil {
+		writeValidation(w, err.Error())
+		return false
+	}
+	return true
 }
 
 // editablePhase loads phaseID under expID and writes the refusal when it is
@@ -581,16 +685,86 @@ func (s *Server) handleDeletePhase(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleStartPhase(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("phaseId")
+	expID, id := r.PathValue("id"), r.PathValue("phaseId")
+	// 404 unless the phase is one of the experiment the path names, as the
+	// phase edit routes answer (editablePhase).
+	phase, err := s.experiments.GetPhase(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) || (err == nil && phase.ExperimentID != expID) {
+		writeErrorCode(w, http.StatusNotFound, codeNotFound, "phase not found", nil)
+		return
+	}
+	if err != nil {
+		s.logger.Error("get phase failed", "error", err, "phase_id", id)
+		writeErrorCode(w, http.StatusInternalServerError, codeInternal, "failed to get phase", nil)
+		return
+	}
 	if !s.preflightPhaseDatasets(w, r, id) {
 		return
 	}
-	if err := s.orch.StartPhase(r.Context(), id); err != nil {
+	if !s.admitPhaseEntry(r.Context(), w, id) {
+		return
+	}
+	// Detach from the request context: the entry waits up to
+	// MANTEION_CONVERGE_TIMEOUT for its fleet, and a client hanging up
+	// meanwhile must not abort it (504 not_converged when the fleet does not
+	// converge).
+	if err := s.orch.StartPhase(context.WithoutCancel(r.Context()), id); err != nil {
 		s.logger.Error("start phase failed", "error", err, "phase_id", id)
 		writeErrorFor(w, err, "phase", err.Error())
 		return
 	}
 	w.WriteHeader(http.StatusAccepted)
+}
+
+// admitPhaseEntry refuses to start or resume a single phase unless its
+// experiment is running, for the two routes that do it (the nested start and
+// the flat resume). A phase's rules, freeze and cache-box role are served only
+// while its experiment runs too, so a phase entered under a planned or ended
+// experiment would drive its load against a bed serving none of it and be
+// harvested as a fault phase that measured no fault. The refusal is the
+// experiment lifecycle's own, 409 invalid_state carrying the experiment's
+// status.
+//
+// Under an experiment that is not running, a pending phase's cache-box rule
+// agreement is checked here first, so its 422 keeps the precedence it has
+// inside StartPhase, which checks it for a fresh start (and still does so
+// itself under a running experiment). The gate is the routes' and not
+// StartPhase's: the scheduler and ResumeExperiment call StartPhase holding the
+// experiment's lock. It takes no lock, so a cancel can land between it and the
+// phase's claim; the cancel then ends the phase like any other, and nothing is
+// served for it meanwhile. ok is false once a response has been written.
+func (s *Server) admitPhaseEntry(ctx context.Context, w http.ResponseWriter, phaseID string) bool {
+	phase, err := s.experiments.GetPhase(ctx, phaseID)
+	if err != nil {
+		if !errors.Is(err, store.ErrNotFound) {
+			s.logger.Error("get phase failed", "error", err, "phase_id", phaseID)
+		}
+		writeErrorFor(w, err, "phase", "failed to get phase")
+		return false
+	}
+	exp, err := s.experiments.Get(ctx, phase.ExperimentID)
+	if err != nil {
+		if !errors.Is(err, store.ErrNotFound) {
+			s.logger.Error("get experiment failed", "error", err, "experiment_id", phase.ExperimentID)
+		}
+		writeErrorFor(w, err, "experiment", "failed to get experiment")
+		return false
+	}
+	if exp.Status == "running" {
+		return true
+	}
+	if phase.Status == "pending" {
+		phases, ruleIDs, ok := s.experimentKeying(ctx, w, exp.ID, phase, nil)
+		if !ok || !s.checkCacheBoxRuleAgreement(ctx, w, phases, ruleIDs) {
+			return false
+		}
+	}
+	// The orchestrator's notRunning refusal, word for word.
+	refusal := &orchestrator.ErrInvalidState{Kind: "experiment", ID: exp.ID, Current: exp.Status, Wanted: "running",
+		Msg: fmt.Sprintf("orchestrator: experiment %q is not running (status=%s)", exp.ID, exp.Status)}
+	s.logger.Warn("phase entry refused", "error", refusal, "phase_id", phaseID)
+	writeErrorFor(w, refusal, "phase", refusal.Error())
+	return false
 }
 
 func (s *Server) handleStopPhase(w http.ResponseWriter, r *http.Request) {
