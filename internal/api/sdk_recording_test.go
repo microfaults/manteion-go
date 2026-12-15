@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	atroposdk "git.ucsc.edu/microfaults/atropos-go"
+	atroposdk "github.com/microfaults/atropos-go"
 
 	"manteion-go/internal/db"
 	"manteion-go/internal/desired"

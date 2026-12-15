@@ -3,19 +3,12 @@ module manteion-go
 go 1.27.3
 
 require (
-	git.ucsc.edu/microfaults/atropos-go v0.1.0
 	github.com/google/uuid v1.6.0
 	github.com/jackc/pgx/v5 v5.13.0
+	github.com/microfaults/atropos-go v0.1.1-0.20261214211503-6a1013e31ba5
 	github.com/open-policy-agent/opa v1.22.4
 	go.opentelemetry.io/otel/trace v1.47.0
 )
-
-// Both repos live as siblings under faults-lab/ in dev, VM, and CI. The build
-// (skaffold + Dockerfile) uses the parent directory as Docker context so this
-// replace resolves identically everywhere. Bump the require pseudoversion in
-// lockstep with breaking atropos-go API changes (see commit history for the
-// FaultRequest slim and similar transitions).
-replace git.ucsc.edu/microfaults/atropos-go => ../atropos-go
 
 require (
 	github.com/agnivade/levenshtein v1.2.2 // indirect

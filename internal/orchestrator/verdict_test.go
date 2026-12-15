@@ -4,7 +4,7 @@ import (
 	"context"
 	"testing"
 
-	atroposdk "git.ucsc.edu/microfaults/atropos-go"
+	atroposdk "github.com/microfaults/atropos-go"
 )
 
 // finishIsolation registers a fake SDK for `frontend` serving `snap` as its

@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 
-	atroposdk "git.ucsc.edu/microfaults/atropos-go"
+	atroposdk "github.com/microfaults/atropos-go"
 )
 
 // GetFault reads an SDK instance's admin fault slots (GET /admin/fault).

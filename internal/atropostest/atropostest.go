@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	atroposdk "git.ucsc.edu/microfaults/atropos-go"
+	atroposdk "github.com/microfaults/atropos-go"
 	"go.opentelemetry.io/otel/trace/noop"
 )
 

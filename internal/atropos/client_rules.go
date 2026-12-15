@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 
-	atroposdk "git.ucsc.edu/microfaults/atropos-go"
+	atroposdk "github.com/microfaults/atropos-go"
 )
 
 // GetRules reads the rules an SDK instance has installed (GET /admin/rules).

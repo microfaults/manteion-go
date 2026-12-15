@@ -13,7 +13,7 @@ import (
 	"encoding/json"
 	"fmt"
 
-	"git.ucsc.edu/microfaults/atropos-go/faultparams"
+	"github.com/microfaults/atropos-go/faultparams"
 )
 
 // Envelope is the catalog's view of a fault's placement: the host knob plus
@@ -131,6 +131,12 @@ var fieldSpecs = map[string][]FieldSpec{
 		{Name: "reset_threshold", Type: "int", Default: 0, Description: "stalls before RST; 0 = never"},
 	},
 	"network/blackhole": {},
+	// Runs as tc netem through the node agent: only an atroposd sidecar whose
+	// agent advertises netem can apply it.
+	"network/packet_loss": {
+		{Name: "loss", Type: "float", Required: true, Description: "percent of packets dropped (0–100]; sidecar with a netem-capable node agent only"},
+		{Name: "correlation", Type: "float", Description: "percent correlation with the previous packet's outcome (0–100)"},
+	},
 	"network/drip": {
 		{Name: "chunk_size", Type: "int", Default: 1, Description: "bytes per chunk"},
 		{Name: "interval", Type: "duration", Description: "pause between chunks"},

@@ -18,7 +18,7 @@ import (
 	"strings"
 	"sync"
 
-	atroposdk "git.ucsc.edu/microfaults/atropos-go"
+	atroposdk "github.com/microfaults/atropos-go"
 )
 
 // Store manages recorded NDJSON cache files plus the in-memory ingest

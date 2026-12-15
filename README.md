@@ -40,38 +40,21 @@ verdict is stored and refuses nothing.
 
 ## Build and run
 
-Requirements: Go 1.27.3 or newer (`go.mod`), Postgres, and a checkout of atropos-go.
+Requirements: Go 1.27.3 or newer (`go.mod`) and Postgres.
 
-`go.mod` requires `git.ucsc.edu/microfaults/atropos-go` and replaces it with `../atropos-go`, so
-the build reads atropos from a sibling directory and never from the network:
+atropos-go is an ordinary dependency: `go.mod` requires `github.com/microfaults/atropos-go` at a
+version, and the build fetches it like any other module. To build against a local checkout
+instead, use a `go.work` file (it is git-ignored) whose `go` line is at least 1.27.3.
 
-```
-<parent>/
-  atropos-go/
-  manteion-go/
-```
-
-The version on the `require` line is not what gets built; the sibling checkout is. To build
-against a checkout somewhere else, use a `go.work` file (it is git-ignored) whose `go` line is at
-least 1.27.3. `internal/faultcatalog` validates fault parameters through atropos's `faultparams`
-package, so which fault types the API accepts depends on the atropos revision you build against.
-
-```bash
-docker compose up -d postgres   # postgres:18-alpine on localhost:5432, user/password/db "manteion"
-go build ./...
-CACHE_DIR=/tmp/manteion-cache go run ./cmd/manteion
-```
-
-manteion migrates the database when it starts and listens on `:9090`. It exits at start-up if
-`CACHE_DIR` is not writable, and the default `/var/cache/manteion` usually is not on a
-workstation. The defaults for zeus and Prometheus are in-cluster service names; set `ZEUS_URL` and
-`PROMETHEUS_URL` to run phases locally.
+`internal/faultcatalog` validates fault parameters through atropos's `faultparams` package, so the
+fault types the API accepts are those of the atropos version in `go.mod`. A test there fails when
+atropos gains a fault type the catalog has no entry for, so moving the version can mean extending
+the catalog in the same change.
 
 The schema is at epoch 2. Migrations in `internal/db/migrations.go` are append-only, and `Migrate`
 refuses a database whose history it does not recognize. Resetting means dropping the database.
 
-The `Dockerfile` expects the parent directory as its build context, with the two checkouts named
-`atropos-go` and `manteion-go`.
+The `Dockerfile` builds from the repository root: `docker build -t manteion:dev .`.
 
 ## Tests
 
@@ -98,11 +81,7 @@ PyYAML; the Makefile header has the install notes.
 ## Continuous integration
 
 `.github/workflows/ci.yml` runs on [Blacksmith](https://www.blacksmith.sh) runners for every pull
-request and every push to `main` or `develop`. Each job checks this repository out as
-`manteion-go/` beside `atropos-go/`, at the atropos commit named by `ATROPOS_REF` in the workflow.
-That commit is the one the tests are known to pass against: `internal/faultcatalog` has a test
-that every fault type in atropos's `faultparams` has a catalog entry, so a newer atropos can fail
-it until the catalog is extended.
+request and every push to `main` or `develop`.
 
 The jobs are `verify` (`make verify`), `race` (`go test -race`), `integration` (`make integration`
 against a `postgres:18-alpine` service container), `openapi` (`make openapi-check`) and `image`,

@@ -9,12 +9,9 @@ metadata:
 build:
   artifacts:
     - image: manteion
-      # Parent dir so the Dockerfile can COPY both ./atropos-go and
-      # ./manteion-go. The go.mod's `replace => ../atropos-go` resolves
-      # identically inside and outside the container this way.
-      context: ..
+      context: .
       docker:
-        dockerfile: manteion-go/Dockerfile
+        dockerfile: Dockerfile
   local:
     # Push to the cluster registry (e.g. localhost:5000 via --default-repo) so
     # k3s/containerd can pull. With push:false the image lands only in the

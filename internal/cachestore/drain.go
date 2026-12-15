@@ -3,7 +3,7 @@ package cachestore
 import (
 	"strings"
 
-	atroposdk "git.ucsc.edu/microfaults/atropos-go"
+	atroposdk "github.com/microfaults/atropos-go"
 )
 
 // RecordDrainReport stores an SDK's W3 drain report for the (experiment_id,

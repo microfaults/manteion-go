@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"testing"
 
-	"git.ucsc.edu/microfaults/atropos-go/faultparams"
+	"github.com/microfaults/atropos-go/faultparams"
 )
 
 // TestEntriesCoverFaultparams pins the UI metadata to the faultparams
